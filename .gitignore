@@ -1,0 +1,22 @@
+# Local tooling, application data, caches and releases
+/local-only/
+/.agent-artifacts/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+*.egg-info/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+/data/
+/.vscode/
+# Never version exported cloud credentials or local authorization files.
+**/ai-config.json
+**/secrets.bin
+**/secrets.tmp
+**/settings.json
+**/sync-state.json
+**/pending-sync.json

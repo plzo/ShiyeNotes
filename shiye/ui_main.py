@@ -1,0 +1,1143 @@
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QFont, QIcon, QKeySequence
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox,
+                               QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+                               QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QVBoxLayout, QWidget)
+
+from . import APP_NAME
+from .ai import AI
+from .config import Settings
+from .editor import NoteEditor
+from .store import Store
+from .sync import Sync
+from .ui_common import Jobs, confirm, describe_changes, error, preview
+
+from .theme import normalize_theme, palette_for, style_for
+
+
+def button(text, callback, name=""):
+    value = QPushButton(text)
+    value.clicked.connect(callback)
+    if name:
+        value.setObjectName(name)
+    value.setCursor(Qt.CursorShape.PointingHandCursor)
+    return value
+
+
+def short_date(value):
+    try:
+        return datetime.fromisoformat(value).astimezone().strftime("%m月%d日 %H:%M")
+    except (ValueError, TypeError):
+        return str(value)
+
+
+class MainWindow(QMainWindow):
+    note_saved = Signal(object)
+
+    def __init__(self, store: Store, settings: Settings):
+        super().__init__()
+        self.store, self.settings = store, settings
+        self.jobs = Jobs(self)
+        self.jobs.sync_progress.connect(self.show_sync_progress)
+        self.settings_sync_pending = False
+        self.settings_login_pending = False
+        self.sync_service = Sync(store, settings)
+        self.current = None
+        self.saving_note = False
+        self.dirty = False
+        self.loading = False
+        self.trash = False
+        self.sync_busy = False
+        self.sync_paused = False
+        self.closing = False
+        self.startup_sync_pending = bool(settings.get("repo"))
+        self.search_generation = 0
+        self.semantic = None
+        self.visible_notes = {}
+        self.setWindowTitle(APP_NAME)
+        self.resize(1380, 880)
+        self.setMinimumSize(1080, 680)
+        self.theme_name = normalize_theme(settings.get("theme", "light"))
+        self.setPalette(palette_for(self.theme_name))
+        self.setStyleSheet(style_for(self.theme_name))
+        self._list_width = 355
+        self.usage_job_pending = False
+        self.build_ui()
+        self.reload()
+        self.new_note()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(lambda: self.start_sync(automatic=True))
+        self.configure_timer()
+        if self.settings.warning:
+            self.statusBar().showMessage(self.settings.warning, 30000)
+        if self.settings.get("repo"):
+            QTimer.singleShot(1200, self.startup_sync)
+
+    def build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        row = QHBoxLayout(central)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("sidebar")
+        self.sidebar.setFixedWidth(200)
+        side = QVBoxLayout(self.sidebar)
+        side.setContentsMargins(22, 30, 22, 18)
+        side.setSpacing(13)
+        brand = QLabel("拾 页")
+        brand.setObjectName("brand")
+        side.addWidget(brand)
+        subtitle = QLabel("A LITTLE SPACE FOR IDEAS")
+        subtitle.setObjectName("brandSub")
+        subtitle.setWordWrap(True)
+        side.addWidget(subtitle)
+        side.addSpacing(30)
+        self.new_button = button("＋  写一条笔记", self.new_note, "primary")
+        self.new_button.setToolTip("新建笔记 · Ctrl+N")
+        side.addWidget(self.new_button)
+        side.addSpacing(20)
+        section = QLabel("我的空间")
+        section.setObjectName("section")
+        side.addWidget(section)
+        self.all_button = button("▤   全部笔记", lambda: self.set_trash(False), "nav")
+        self.all_button.setCheckable(True)
+        self.all_button.setChecked(True)
+        self.trash_button = button("↶   回收站", lambda: self.set_trash(True), "nav")
+        self.trash_button.setCheckable(True)
+        side.addWidget(self.all_button)
+        side.addWidget(self.trash_button)
+        side.addSpacing(16)
+        self.assistant_button = button("✧   AI 笔记助手", self.open_assistant, "nav")
+        side.addWidget(self.assistant_button)
+        side.addStretch()
+        note = QLabel("灵感先记下，\n慢慢整理成自己的知识。")
+        note.setObjectName("section")
+        note.setWordWrap(True)
+        side.addWidget(note)
+        side.addSpacing(12)
+        self.sync_status = QLabel("本地优先 · 离线可用")
+        self.sync_status.setObjectName("syncStatus")
+        self.sync_status.setWordWrap(True)
+        side.addWidget(self.sync_status)
+        self.sync_button = button("↻   立即同步", self.start_sync, "nav")
+        self.storage_button = button("存储用量", self.open_storage_usage, "nav")
+        self.storage_button.setStyleSheet("padding:6px 12px;")
+        self.settings_button = button("⚙   设置", self.open_settings, "nav")
+        side.addWidget(self.sync_button)
+        side.addWidget(self.storage_button)
+        side.addWidget(self.settings_button)
+        row.addWidget(self.sidebar)
+        workspace = QWidget()
+        work = QVBoxLayout(workspace)
+        work.setContentsMargins(28, 25, 28, 18)
+        work.setSpacing(18)
+        self.header_panel = QWidget()
+        header = QHBoxLayout(self.header_panel)
+        header.setContentsMargins(0, 0, 0, 0)
+        self.heading = QLabel("我的笔记")
+        self.heading.setObjectName("heading")
+        header.addWidget(self.heading)
+        self.list_toggle = button("收起列表", self.toggle_note_list, "compact")
+        self.list_toggle.setToolTip("切换笔记列表显示 · Ctrl+\\")
+        header.addWidget(self.list_toggle)
+        header.addStretch()
+        self.backup_button = button("导出备份", self.export_backup)
+        self.restore_button = button("恢复备份", self.import_backup)
+        header.addWidget(self.backup_button)
+        header.addWidget(self.restore_button)
+        work.addWidget(self.header_panel)
+        search_row = QHBoxLayout()
+        self.query = QLineEdit()
+        self.query.setPlaceholderText("搜索标题、正文或标签，或描述你记得的内容…")
+        self.query.setClearButtonEnabled(True)
+        self.query.textChanged.connect(self.schedule_search)
+        self.query.returnPressed.connect(self.search)
+        self.search_mode = QComboBox()
+        self.search_mode.addItems(["关键词", "语义搜索", "合并结果"])
+        self.search_mode.currentIndexChanged.connect(self.search_mode_changed)
+        self.search_button = button("搜索", self.search, "primary")
+        search_row.addWidget(self.query, 1)
+        search_row.addWidget(self.search_mode)
+        search_row.addWidget(self.search_button)
+        work.addLayout(search_row)
+        self.debounce = QTimer(self)
+        self.debounce.setSingleShot(True)
+        self.debounce.setInterval(220)
+        self.debounce.timeout.connect(self.keyword_refresh)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        self.workspace_split = split
+        work.addWidget(split, 1)
+        left = QWidget()
+        self.notes_panel = left
+        left.setMinimumWidth(325)
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 18, 0)
+        ll.setSpacing(12)
+        filters = QHBoxLayout()
+        self.category_filter = QComboBox()
+        self.category_filter.addItem("全部分类", "")
+        self.category_filter.currentIndexChanged.connect(self.filter_changed)
+        self.time_filter = QComboBox()
+        self.time_filter.addItem("全部时间", 0)
+        self.time_filter.addItem("最近 7 天", 7)
+        self.time_filter.addItem("最近 30 天", 30)
+        self.time_filter.currentIndexChanged.connect(self.filter_changed)
+        filters.addWidget(self.category_filter, 1)
+        filters.addWidget(self.time_filter)
+        ll.addLayout(filters)
+        self.count = QLabel("0 条笔记")
+        self.count.setObjectName("muted")
+        selection_header = QHBoxLayout()
+        selection_header.addWidget(self.count, 1)
+        self.select_all_button = button("全选", self.select_all_visible)
+        self.clear_selection_button = button("取消选择", self.clear_note_selection)
+        selection_header.addWidget(self.select_all_button)
+        selection_header.addWidget(self.clear_selection_button)
+        ll.addLayout(selection_header)
+        hint = QLabel("Ctrl 多选 · Shift 连选 · Ctrl+A 全选当前结果")
+        hint.setObjectName("muted")
+        ll.addWidget(hint)
+        self.bulk_bar = QWidget()
+        bulk_layout = QVBoxLayout(self.bulk_bar)
+        bulk_layout.setContentsMargins(0, 0, 0, 0)
+        bulk_layout.setSpacing(6)
+        self.selection_label = QLabel("未选择笔记")
+        self.selection_label.setObjectName("muted")
+        bulk_layout.addWidget(self.selection_label)
+        bulk_actions = QHBoxLayout()
+        bulk_actions.setSpacing(5)
+        self.bulk_delete_button = button("移入回收站", lambda: self.bulk_notes("trash"), "danger")
+        self.bulk_restore_button = button("恢复", lambda: self.bulk_notes("restore"))
+        self.bulk_purge_button = button("彻底删除", lambda: self.bulk_notes("purge"), "danger")
+        self.bulk_delete_button.setToolTip("仅将已选择笔记移入回收站，可恢复")
+        self.bulk_purge_button.setToolTip("删除前确认并备份；不抹除已有备份和 GitHub 历史")
+        self.bulk_pin_button = button("置顶", lambda: self.bulk_notes("pin"))
+        self.bulk_unpin_button = button("取消置顶", lambda: self.bulk_notes("unpin"))
+        for action in (self.bulk_delete_button, self.bulk_restore_button, self.bulk_purge_button, self.bulk_pin_button, self.bulk_unpin_button):
+            action.setStyleSheet("padding: 7px 8px;")
+            bulk_actions.addWidget(action)
+        bulk_layout.addLayout(bulk_actions)
+        ll.addWidget(self.bulk_bar)
+        self.list_widget = QListWidget()
+        self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        delete_selection = QAction(self.list_widget)
+        delete_selection.setShortcut(QKeySequence("Delete"))
+        delete_selection.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        delete_selection.triggered.connect(lambda: self.bulk_notes("purge" if self.trash else "trash"))
+        self.list_widget.addAction(delete_selection)
+        self.list_widget.setWordWrap(True)
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.currentItemChanged.connect(self.selection_changed)
+        self.list_widget.itemSelectionChanged.connect(self.update_selection_controls)
+        ll.addWidget(self.list_widget, 1)
+        self.empty_label = QLabel("还没有笔记\n点「写一条笔记」，留住第一个想法。")
+        self.empty_label.setObjectName("muted")
+        self.empty_label.setWordWrap(True)
+        ll.addWidget(self.empty_label)
+        split.addWidget(left)
+        editor = QWidget()
+        self.editor_panel = editor
+        self.editor_layout = QVBoxLayout(editor)
+        self.editor_layout.setContentsMargins(22, 0, 0, 0)
+        self.editor_layout.setSpacing(14)
+        self.editor_meta = QLabel("新笔记 · 先记下来，再慢慢整理")
+        self.editor_meta.setObjectName("muted")
+        meta_row = QHBoxLayout()
+        meta_row.addWidget(self.editor_meta, 1)
+        self.pin_button = button("置顶", self.toggle_pin)
+        self.pin_button.setCheckable(True)
+        meta_row.addWidget(self.pin_button)
+        self.editor_layout.addLayout(meta_row)
+        self.title = QLineEdit()
+        self.title.setObjectName("title")
+        self.title.setPlaceholderText("给这个想法起个标题")
+        self.title.setMaxLength(200)
+        self.editor_layout.addWidget(self.title)
+        metadata = QHBoxLayout()
+        self.category = QLineEdit()
+        self.category.setPlaceholderText("分类 · 未分类")
+        self.category.setMaximumWidth(180)
+        self.category.setMaxLength(80)
+        self.tags = QLineEdit()
+        self.tags.setPlaceholderText("标签，用逗号分隔")
+        metadata.addWidget(self.category)
+        metadata.addWidget(self.tags, 1)
+        self.editor_layout.addLayout(metadata)
+        self.body = NoteEditor(self.store)
+        self.body.set_theme(self.theme_name)
+        self.body.setObjectName("body")
+        self.body.setPlaceholderText("从这里开始。\n\n一段记录，一个念头，或一份值得留下的文字。\n所有内容先存本地，没有网络也可以安心记录。")
+        self.body.setTabStopDistance(32)
+        self.editor_layout.addWidget(self.body, 1)
+        self.word_count = QLabel("0 字 · 尚未保存")
+        self.word_count.setObjectName("muted")
+        self.editor_layout.addWidget(self.word_count)
+        actions = QHBoxLayout()
+        self.save_button = button("保存笔记   Ctrl+S", self.save_note, "primary")
+        self.classify_button = button("✧ 分类建议", self.classify_note)
+        self.history_button = button("历史版本", self.show_history)
+        self.delete_button = button("移到回收站", self.delete_note, "danger")
+        self.purge_button = button("彻底删除", self.purge_current, "danger")
+        self.purge_button.setVisible(False)
+        for item in (self.save_button, self.classify_button, self.history_button, self.delete_button, self.purge_button):
+            actions.addWidget(item)
+        actions.addStretch()
+        self.editor_layout.addLayout(actions)
+        split.addWidget(editor)
+        split.setSizes([355, 725])
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        row.addWidget(workspace, 1)
+        for field in (self.title, self.category, self.tags):
+            field.textChanged.connect(self.mark_dirty)
+        self.body.textChanged.connect(self.mark_dirty)
+        for keys, function in (("Ctrl+S", self.save_note), ("Ctrl+N", self.new_note), ("Ctrl+F", self.query.setFocus), ("Ctrl+\\", self.toggle_note_list)):
+            action = QAction(self)
+            action.setShortcut(QKeySequence(keys))
+            action.triggered.connect(function)
+            self.addAction(action)
+        self.sync_progress = QProgressBar()
+        self.sync_progress.setRange(0, 100)
+        self.sync_progress.setValue(0)
+        self.sync_progress.setFixedWidth(180)
+        self.sync_progress.setVisible(False)
+        self.progress_label = QLabel("")
+        self.progress_label.setObjectName("muted")
+        self.statusBar().addPermanentWidget(self.progress_label)
+        self.statusBar().addPermanentWidget(self.sync_progress)
+        self.statusBar().showMessage("就绪 · 笔记保存在本机，AI 和同步按需联网")
+        self.refresh_usage_label()
+        self.usage_timer = QTimer(self)
+        self.usage_timer.setInterval(30_000)
+        self.usage_timer.timeout.connect(self.refresh_usage_label)
+        self.usage_timer.start()
+
+    def apply_theme(self, name):
+        name = normalize_theme(name)
+        if name == self.theme_name:
+            return
+        self.theme_name = name
+        app = QApplication.instance()
+        if app is not None:
+            app.setPalette(palette_for(name))
+            app.setStyleSheet(style_for(name))
+        self.setPalette(palette_for(name))
+        self.setStyleSheet(style_for(name))
+        self.body.set_theme(name)
+        for dialog in self.findChildren(QDialog):
+            dialog.setPalette(palette_for(name))
+
+    def toggle_note_list(self):
+        visible = self.notes_panel.isVisible()
+        if visible:
+            self._list_width = max(325, self.workspace_split.sizes()[0])
+        self.notes_panel.setVisible(not visible)
+        self.list_toggle.setText("展开列表" if visible else "收起列表")
+        self.editor_layout.setContentsMargins(0 if visible else 22, 0, 0, 0)
+        if not visible:
+            self.workspace_split.setSizes([self._list_width, max(500, self.workspace_split.width() - self._list_width)])
+        self.body.source.setFocus()
+
+    def refresh_usage_label(self):
+        from .storage_usage import format_bytes
+        try:
+            size = self.store.path.stat().st_size
+            self.storage_button.setText("存储 " + format_bytes(size))
+            self.storage_button.setToolTip("笔记库文件：" + format_bytes(size) + "；点击查看图片、历史、备份、缓存明细")
+        except OSError:
+            self.storage_button.setText("存储用量")
+
+    def open_storage_usage(self):
+        from .storage_usage import collect_usage, format_bytes
+        from .store import MAX_DATABASE_BYTES
+        from PySide6.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView
+        dialog = QDialog(self)
+        dialog.setWindowTitle("存储用量 · 拾页")
+        dialog.resize(620, 570)
+        layout = QVBoxLayout(dialog)
+        intro = QLabel("本地入库不设 45 MiB 总上限；当前分块同步快照上限 512 MiB。\n单篇含图片限 32 MiB，正文最多 50 万字符，单图 8 MiB。")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        table = QTableWidget(0, 2)
+        table.verticalHeader().setVisible(False)
+        table.setHorizontalHeaderLabels(["项目", "当前占用 / 数量"])
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(table, 1)
+        hint = QLabel("正在后台统计。数据库大小含空闲页；正文、历史、图片是逻辑载荷，不可与物理文件大小直接相加。")
+        hint.setWordWrap(True)
+        hint.setObjectName("muted")
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        alive = [True]
+        def ready(values):
+            if not alive[0]:
+                return
+            rows = [("笔记库文件", format_bytes(values["database_bytes"])),
+                    ("活动笔记 / 回收站", f"{values['active_notes']} / {values['trash_notes']} 条"),
+                    ("历史版本", f"{values['history_versions']} 个"),
+                    ("笔记文字载荷", format_bytes(values["text_bytes"])),
+                    ("图片载荷", format_bytes(values["image_bytes"]) + f" · {values['image_count']} 张"),
+                    ("历史文字载荷", format_bytes(values["history_bytes"])),
+                    ("本机备份", format_bytes(values["backups_bytes"])),
+                    ("可重建缓存", format_bytes(values["cache_bytes"])),
+                    ("同步基线等辅助文件", format_bytes(values["auxiliary_bytes"])),
+                    ("数据目录实际文件合计", format_bytes(values["data_directory_bytes"])),
+                    ("所在磁盘可用", format_bytes(values["free_disk_bytes"]))]
+            table.setRowCount(len(rows))
+            for row, (name, value) in enumerate(rows):
+                table.setItem(row, 0, QTableWidgetItem(name))
+                table.setItem(row, 1, QTableWidgetItem(value))
+            hint.setText("同步保护阈值：" + format_bytes(MAX_DATABASE_BYTES) + "；不是 GitHub 仓库配额。已有备份和 Git 历史不会自动清理。")
+        self.jobs.submit(lambda: collect_usage(self.store), ready, lambda message: hint.setText(str(message)) if alive[0] else None)
+        dialog.exec()
+        alive[0] = False
+
+    def mark_dirty(self):
+        if self.loading:
+            return
+        self.dirty = True
+        self.sync_service.protected_ids = frozenset({self.current["id"]}) if self.current else frozenset()
+        self.word_count.setText(f"{self.body.source.document().characterCount() - 1:,} 字 · 有未保存修改")
+
+    def guard(self, auto_ai=True):
+        if self.saving_note:
+            self.statusBar().showMessage("本地保存尚未完成，请稍候；当前草稿不会丢失。", 5000)
+            return False
+        if not self.dirty:
+            return True
+        answer = QMessageBox.question(self, "未保存的笔记", "是否先保存当前修改？", QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Save)
+        if answer == QMessageBox.StandardButton.Cancel:
+            return False
+        if answer == QMessageBox.StandardButton.Save:
+            requested = self.save_note(auto_ai=auto_ai, new_blank=False)
+            return bool(requested) and not self.saving_note
+        self.dirty = False
+        return True
+
+    def new_note(self):
+        if not self.guard():
+            return
+        self.current = None
+        self.trash = False
+        self.all_button.setChecked(True)
+        self.trash_button.setChecked(False)
+        self.heading.setText("我的笔记")
+        self.load_current()
+        with QSignalBlocker(self.list_widget):
+            self.list_widget.clearSelection()
+        self.title.setFocus()
+        self.reload(preserve_selection=False)
+
+    def load_current(self):
+        if self.current:
+            self.current = self.store.get(self.current["id"])
+        self.loading = True
+        note = self.current or {}
+        self.title.setText(note.get("title", ""))
+        self.body.setPlainText(note.get("body", ""))
+        self.category.setText(note.get("category", ""))
+        self.tags.setText(", ".join(note.get("tags", [])))
+        self.editor_meta.setText(f"创建 {short_date(note['created_at'])}  ·  修改 {short_date(note['updated_at'])}" if note else "新笔记 · 先记下来，再慢慢整理")
+        readonly = bool(note.get("deleted"))
+        for field in (self.title, self.body, self.category, self.tags):
+            field.setReadOnly(readonly)
+        self.save_button.setEnabled(not readonly)
+        self.classify_button.setEnabled(not readonly)
+        self.history_button.setEnabled(bool(note))
+        self.delete_button.setEnabled(bool(note))
+        self.pin_button.setEnabled(bool(note) and not readonly)
+        self.pin_button.setChecked(bool(note.get("pinned")))
+        self.pin_button.setText("已置顶 · 取消" if note.get("pinned") else "置顶")
+        self.purge_button.setVisible(readonly)
+        self.purge_button.setEnabled(readonly)
+        self.delete_button.setText("恢复笔记" if readonly else "移到回收站")
+        self.dirty = False
+        self.sync_service.protected_ids = frozenset()
+        self.loading = False
+        self.word_count.setText(f"{self.body.source.document().characterCount() - 1:,} 字 · {'已保存到本地' if note else '尚未保存'}")
+
+    def save_note(self, checked=False, auto_ai=True, new_blank=True):
+        if self.saving_note:
+            return False
+        if self.current and self.current["deleted"]:
+            return False
+        # Long documents are committed off the GUI thread. The editor stays intact
+        # until SQLite confirms success, so failures cannot lose the user's draft.
+        if self.body.source.document().characterCount() > 20_000:
+            title, body, category = self.title.text(), self.body.toPlainText(), self.category.text()
+            tags = [v.strip().lstrip("#") for v in self.tags.text().replace("，", ",").split(",") if v.strip()]
+            from .store import validate_note
+            try:
+                validate_note(title, body, category, tags)
+            except ValueError as exc:
+                error(self, exc)
+                return False
+            previous = dict(self.current) if self.current else None
+            images = self.body.images_for_save()
+            self.saving_note = True
+            self.save_button.setEnabled(False)
+            self.body.setReadOnly(True)
+            self.title.setReadOnly(True)
+            self.category.setReadOnly(True)
+            self.tags.setReadOnly(True)
+            self.statusBar().showMessage("正在本地保存长文，内容完整保留…")
+            store = self.store
+            def commit():
+                return store.save(title, body, category, tags, previous["id"] if previous else None,
+                                  previous["updated_at"] if previous else None, images=images)
+            def unlock():
+                self.saving_note = False
+                self.save_button.setEnabled(True)
+                for field in (self.body, self.title, self.category, self.tags):
+                    field.setReadOnly(False)
+            def saved(note):
+                unlock()
+                self.current = note
+                self.dirty = False
+                if new_blank:
+                    self.current = None
+                    self.new_note()
+                else:
+                    self.reload()
+                self.statusBar().showMessage("长文已保存到本地，后台同步将按需处理。", 7000)
+                self.note_saved.emit(note)
+                if auto_ai and self.settings.get("ai_consent") and self.settings.get("base_url") and self.settings.get("model") and self.settings.secret("api_key"):
+                    classify = bool(self.settings.get("auto_classify"))
+                    if not title.strip() or classify:
+                        self.request_classification(note, automatic=True, generate_title=not title.strip(), classify=classify)
+            def failed(message):
+                unlock()
+                error(self, "长文保存失败，原草稿仍在编辑器中。\n" + str(message))
+            self.jobs.submit(commit, saved, failed)
+            return True
+        try:
+            needs_title = not self.title.text().strip()
+            tags = [value.strip().lstrip("#") for value in self.tags.text().replace("，", ",").split(",") if value.strip()]
+            previous = self.current
+            previous_id = previous["id"] if previous else None
+            previous_version = previous["updated_at"] if previous else None
+            saved = self.store.save(self.title.text(), self.body.toPlainText(), self.category.text(), tags,
+                                    previous_id, previous_version,
+                                    images=self.body.images_for_save())
+            changed = previous is None or saved["updated_at"] != previous_version
+            self.current = saved
+            self.dirty = False
+            self.semantic = None
+            self.search_generation += 1
+            if new_blank:
+                # Do not load/render the just-saved body only to discard it immediately.
+                self.current = None
+                self.new_note()
+            else:
+                self.reload()
+                self.word_count.setText(f"{self.body.source.document().characterCount() - 1:,} 字 · 已保存到本地")
+            self.statusBar().showMessage("已保存到本地，等待下次同步；已新建空白笔记。" if new_blank and changed else "笔记已保存到本地，等待下次同步。" if changed else "内容没有变化，无需新增版本或同步。", 7000)
+            if changed and self.settings.get("repo"):
+                self.sync_status.setText("本地有更新 · 等待同步")
+            if changed and auto_ai and self.settings.get("ai_consent") and self.settings.get("base_url") and self.settings.get("model") and self.settings.secret("api_key"):
+                classify = bool(self.settings.get("auto_classify"))
+                if needs_title or classify:
+                    self.request_classification(saved, automatic=True, generate_title=needs_title, classify=classify)
+            return True
+        except Exception as exc:
+            error(self, exc)
+            return False
+
+    def reload(self, preserve_selection=True):
+        selected_ids = self.selected_note_ids() if preserve_selection else []
+        selected_category = self.category_filter.currentData() or ""
+        categories = self.store.categories(trash=self.trash)
+        with QSignalBlocker(self.category_filter):
+            self.category_filter.clear()
+            self.category_filter.addItem("全部分类", "")
+            for name in categories:
+                self.category_filter.addItem(name, name)
+            index = self.category_filter.findData(selected_category)
+            self.category_filter.setCurrentIndex(max(index, 0))
+        query = self.query.text().strip()
+        notes = self.store.list("" if self.semantic is not None else query, self.category_filter.currentData() or "", self.time_filter.currentData() or 0, self.trash, summary=True)
+        if self.semantic is not None:
+            notes = [n for n in notes if n["id"] in self.semantic]
+            notes.sort(key=lambda n: (n.get("pinned", 0), self.semantic[n["id"]].get("score", 0)), reverse=True)
+        self.visible_notes = {note["id"]: note for note in notes}
+        with QSignalBlocker(self.list_widget):
+            self.list_widget.clear()
+            for note in notes:
+                summary_body = re.sub(r"!\[[^\]]*\]\(shiye-image:[a-f0-9]{64}\)", "[图片]", note["body"])
+                summary = " ".join(summary_body.split())[:85] or "（无正文）"
+                prefix = "↑ 置顶 · " if note.get("pinned") else ""
+                text = f"{prefix}{note['title']}\n\n{summary}\n\n{note['category']}  ·  {short_date(note['updated_at'])}"
+                if self.semantic and note["id"] in self.semantic:
+                    reason = self.semantic[note["id"]].get("reason", "")
+                    if reason:
+                        text += "\n" + reason
+                item = QListWidgetItem(text)
+                item.setData(Qt.ItemDataRole.UserRole, note["id"])
+                self.list_widget.addItem(item)
+                if note["id"] in selected_ids:
+                    item.setSelected(True)
+                if self.current and self.current["id"] == note["id"]:
+                    self.list_widget.setCurrentItem(item, QItemSelectionModel.SelectionFlag.NoUpdate)
+        self.count.setText(f"{len(notes)} 条{'已删除' if self.trash else ''}笔记" + (" · 语义结果" if self.semantic is not None else ""))
+        self.empty_label.setVisible(not notes)
+        self.empty_label.setText("没有匹配的笔记\n试试其他关键词、分类或时间范围。" if query else "这里还没有笔记\n点「写一条笔记」，留住第一个想法。")
+        self.update_selection_controls()
+        self.refresh_usage_label()
+
+    def selected_note_ids(self):
+        return [item.data(Qt.ItemDataRole.UserRole) for item in self.list_widget.selectedItems()]
+
+    def update_selection_controls(self):
+        count = len(self.selected_note_ids())
+        self.selection_label.setText(f"已选择 {count} 条" if count else "选择笔记后可批量操作")
+        for action in (self.bulk_delete_button, self.bulk_restore_button, self.bulk_purge_button, self.bulk_pin_button, self.bulk_unpin_button):
+            action.setEnabled(bool(count))
+        self.bulk_delete_button.setVisible(not self.trash)
+        self.bulk_restore_button.setVisible(self.trash)
+        self.bulk_purge_button.setVisible(self.trash)
+        if self.current and self.current["id"] in self.visible_notes:
+            self.purge_button.setVisible(bool(self.current["deleted"]))
+            self.purge_button.setEnabled(True)
+        self.clear_selection_button.setEnabled(bool(count))
+        self.select_all_button.setEnabled(self.list_widget.count() > 0)
+
+    def select_all_visible(self):
+        self.list_widget.selectAll()
+        self.list_widget.setFocus()
+
+    def clear_note_selection(self):
+        self.list_widget.clearSelection()
+
+    def bulk_notes(self, action, note_ids=None):
+        ids = list(note_ids or self.selected_note_ids())
+        if not ids:
+            return
+        expected = {note_id: self.visible_notes[note_id]["updated_at"] for note_id in ids if note_id in self.visible_notes}
+        if self.current and self.current["id"] in ids:
+            expected[self.current["id"]] = self.current["updated_at"]
+        # Persist/discard the editor before forming the final version-bound batch.
+        current_id = self.current["id"] if self.current else None
+        was_dirty = self.dirty
+        if not self.guard():
+            return
+        if was_dirty and current_id in expected:
+            refreshed = self.store.get(current_id)
+            if refreshed:
+                expected[current_id] = refreshed["updated_at"]
+        labels = {"trash": "移入回收站", "restore": "恢复笔记", "purge": "彻底删除", "pin": "置顶", "unpin": "取消置顶"}
+        title = labels[action]
+        if action == "purge":
+            explanation = (f"将彻底删除选中的 {len(ids)} 条回收站笔记、其全部历史版本，以及不再被其他笔记或历史引用的图片。\n\n"
+                           "删除后不能在回收站恢复；操作前会保存一份本机备份。已有备份、其他设备和 GitHub 提交历史中的副本不会被抹除，同步后才会更新云端当前库。\n\n确认彻底删除？")
+        else:
+            explanation = f"将对选中的 {len(ids)} 条笔记执行“{title}”。是否继续？"
+        if not confirm(self, title, explanation):
+            return
+        try:
+            result = self.store.bulk(ids, action, expected=expected)
+            if self.current and self.current["id"] in ids and action in ("trash", "restore", "purge"):
+                self.current = None
+                self.load_current()
+            elif self.current and self.current["id"] in ids and not self.dirty:
+                self.load_current()
+            self.semantic = None
+            self.search_generation += 1
+            self.reload()
+            message = f"已对 {result['count']} 条笔记执行{title}。"
+            if result.get("backup"):
+                message += " 删除前备份已保存在数据目录 backups 中。"
+            self.statusBar().showMessage(message, 12000)
+        except Exception as exc:
+            error(self, exc)
+
+    def purge_current(self):
+        if self.current and self.current["deleted"]:
+            self.bulk_notes("purge", [self.current["id"]])
+
+    def selection_changed(self, item, previous):
+        if item is None:
+            return
+        # Saving in guard() rebuilds the QListWidget and destroys its old items.
+        note_id = item.data(Qt.ItemDataRole.UserRole)
+        previous_id = previous.data(Qt.ItemDataRole.UserRole) if previous else None
+        selected_ids = self.selected_note_ids()
+        if not self.guard():
+            with QSignalBlocker(self.list_widget):
+                for index in range(self.list_widget.count()):
+                    candidate = self.list_widget.item(index)
+                    if candidate.data(Qt.ItemDataRole.UserRole) == previous_id:
+                        self.list_widget.setCurrentItem(candidate, QItemSelectionModel.SelectionFlag.NoUpdate)
+                        break
+            return
+        self.current = self.store.get(note_id)
+        with QSignalBlocker(self.list_widget):
+            for index in range(self.list_widget.count()):
+                candidate = self.list_widget.item(index)
+                if candidate.data(Qt.ItemDataRole.UserRole) in selected_ids:
+                    candidate.setSelected(True)
+                if candidate.data(Qt.ItemDataRole.UserRole) == note_id:
+                    self.list_widget.setCurrentItem(candidate, QItemSelectionModel.SelectionFlag.NoUpdate)
+        self.load_current()
+        self.update_selection_controls()
+
+    def set_trash(self, value):
+        if not self.guard():
+            return
+        self.trash, self.current, self.semantic = value, None, None
+        self.all_button.setChecked(not value)
+        self.trash_button.setChecked(value)
+        self.heading.setText("回收站" if value else "我的笔记")
+        self.load_current()
+        self.reload(preserve_selection=False)
+
+    def schedule_search(self):
+        self.search_generation += 1
+        if self.search_mode.currentIndex() == 0 or not self.query.text():
+            self.debounce.start()
+        elif self.semantic is not None:
+            self.statusBar().showMessage("搜索内容已改变，点击「搜索」更新语义结果。", 6000)
+
+    def keyword_refresh(self):
+        self.semantic = None
+        self.reload()
+
+    def filter_changed(self):
+        self.search_generation += 1
+        self.semantic = None
+        self.reload()
+
+    def search_mode_changed(self):
+        self.search_generation += 1
+        self.semantic = None
+        self.reload()
+
+    def search(self):
+        self.debounce.stop()
+        query = self.query.text().strip()
+        mode = self.search_mode.currentIndex()
+        if not query or mode == 0:
+            self.keyword_refresh()
+            return
+        try:
+            if self.trash:
+                raise ValueError("回收站仅支持关键词搜索，恢复笔记后可使用语义搜索。")
+            client = self.ai_client()
+            notes = self.store.list(category=self.category_filter.currentData() or "", days=self.time_filter.currentData() or 0)
+            if not notes:
+                return error(self, "当前筛选范围内没有笔记。")
+            if not confirm(self, "语义搜索", f"将把当前范围内 {len(notes)} 条笔记的完整内容分批发送到你配置的 API，由模型判断相关性。可能产生多次调用费用。是否继续？"):
+                return
+            self.search_generation += 1
+            generation = self.search_generation
+            self.search_button.setEnabled(False)
+            self.statusBar().showMessage("正在进行语义搜索，可继续浏览与编辑…")
+            def done(matches):
+                self.search_button.setEnabled(True)
+                if generation != self.search_generation:
+                    return self.statusBar().showMessage("筛选条件已改变，旧的语义结果未显示，请重新搜索。", 8000)
+                if mode == 2:
+                    for note in self.store.list(query, self.category_filter.currentData() or "", self.time_filter.currentData() or 0):
+                        matches.setdefault(note["id"], {"score": 0.35, "reason": "关键词匹配"})
+                self.semantic = matches
+                self.reload()
+                self.statusBar().showMessage("语义搜索完成。", 5000)
+            def failed(message):
+                self.search_button.setEnabled(True)
+                self.statusBar().showMessage("语义搜索失败，可重试。", 8000)
+                error(self, message)
+            self.jobs.submit(lambda: client.search(query, notes), done, failed)
+        except Exception as exc:
+            error(self, exc)
+
+    def ai_client(self):
+        if not self.settings.get("ai_consent"):
+            raise ValueError("请先在设置中配置大模型，并允许将笔记发送给该服务。")
+        return AI(self.settings.get("base_url"), self.settings.secret("api_key"), self.settings.get("model"))
+
+    def classify_note(self):
+        needs_title = not self.title.text().strip()
+        if not self.guard(auto_ai=False):
+            return
+        if not self.current or self.current["deleted"]:
+            return error(self, "请先打开一条已保存笔记。")
+        self.request_classification(dict(self.current), automatic=False, generate_title=needs_title)
+
+    def request_classification(self, note, automatic=False, generate_title=False, classify=True):
+        try:
+            client = self.ai_client()
+            self.classify_button.setEnabled(False)
+            operation_label = "标题与分类" if generate_title and classify else "标题" if generate_title else "分类"
+            self.statusBar().showMessage(f"正在生成「{note['title']}」的{operation_label}，不影响继续记录…")
+            needs_confirm = not automatic or self.settings.get("classify_confirm", True)
+            def failure(message):
+                self.classify_button.setEnabled(not bool(self.current and self.current["deleted"]))
+                self.statusBar().showMessage(f"「{note['title']}」{operation_label}未完成：{message}；正文已保存，保留现有标题，可打开笔记重试。", 20000)
+                if not automatic:
+                    error(self, message)
+            def done(result):
+                self.classify_button.setEnabled(not bool(self.current and self.current["deleted"]))
+                latest = self.store.get(note["id"])
+                if not latest or latest["deleted"] or latest["updated_at"] != note["updated_at"]:
+                    return failure("笔记已变化，旧建议未应用")
+                # Never replace a later unsaved draft while an earlier classification finishes.
+                if self.current and self.current["id"] == note["id"] and self.dirty:
+                    return failure("该笔记有新的未保存编辑，旧建议未应用")
+                # Model output is restricted to the purpose of this request, never arbitrary fields.
+                allowed = ({"title"} if generate_title else set()) | ({"category", "tags"} if classify else set())
+                values = {key: value for key, value in result.items() if key in allowed}
+                # Auto-title is allowed by leaving title empty; classification keeps its own
+                # confirmation policy. A cancelled category preview must not prevent naming.
+                if needs_confirm and classify:
+                    proposed = {"action": "update", "id": note["id"], "expected": note["updated_at"], **values}
+                    if not preview(self, "确认分类建议 · " + note["title"], describe_changes([proposed], self.store)):
+                        values = {key: value for key, value in values.items() if key == "title"}
+                if not values:
+                    return
+                change = {"action": "update", "id": note["id"], "expected": note["updated_at"], **values}
+                try:
+                    self.store.apply([change])
+                    self.reload()
+                    if self.current and self.current["id"] == note["id"] and not self.dirty:
+                        self.load_current()
+                    self.statusBar().showMessage(f"「{note['title']}」{operation_label}已更新；当前草稿未受影响。", 7000)
+                except Exception as exc:
+                    failure(str(exc))
+            operation = (lambda: client.enrich(note, generate_title=True, classify=classify)) if generate_title else (lambda: client.classify(note))
+            self.jobs.submit(operation, done, failure)
+        except Exception as exc:
+            if automatic:
+                self.statusBar().showMessage(f"正文已保存，分类失败：{exc}；可打开笔记重试。", 15000)
+            else:
+                error(self, exc)
+
+    def toggle_pin(self):
+        if not self.current or self.current["deleted"]:
+            return
+        note_id = self.current["id"]
+        if not self.guard():
+            self.pin_button.setChecked(bool(self.current.get("pinned")))
+            return
+        try:
+            latest = self.store.get(note_id)
+            self.store.set_pinned(note_id, not bool(latest.get("pinned")), expected=latest["updated_at"])
+            self.current = self.store.get(note_id)
+            self.load_current()
+            self.reload()
+        except Exception as exc:
+            error(self, exc)
+
+    def delete_note(self):
+        if not self.current or not self.guard():
+            return
+        restore = bool(self.current["deleted"])
+        if not confirm(self, "恢复笔记" if restore else "移到回收站", "确认恢复这条笔记？" if restore else "笔记会移入回收站，不会永久删除。确认继续？"):
+            return
+        try:
+            self.store.delete(self.current["id"], restore=restore)
+            self.current = None
+            self.load_current()
+            self.reload()
+        except Exception as exc:
+            error(self, exc)
+
+    def history_records(self, note_id):
+        note = self.store.get(note_id)
+        if not note:
+            return []
+        records = self.store.history(note_id)
+        current = {"note_id": note_id, "version": self.store.version(note_id), "saved_at": note["updated_at"],
+                   "snapshot": json.dumps(note, ensure_ascii=False), "current": True}
+        return [current, *records]
+
+    def show_history(self):
+        if not self.current or not self.guard():
+            return
+        note_id = self.current["id"]
+        records = self.history_records(note_id)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("历史版本 · " + self.current["title"])
+        dialog.resize(800, 600)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("每条笔记独立从第 1 版计数。显示当前版及最近 100 个历史版本；恢复会生成新版本，保留原内容。"))
+        versions = QComboBox()
+        for item in records:
+            label = f"第 {item['version']} 版" + ("（当前）" if item.get("current") else "")
+            versions.addItem(label + " · " + short_date(item["saved_at"]), item)
+        layout.addWidget(versions)
+        content = QPlainTextEdit()
+        content.setReadOnly(True)
+        layout.addWidget(content, 1)
+        restore = QPushButton("恢复选中版本")
+        def show():
+            item = versions.currentData()
+            content.setPlainText(json.dumps(json.loads(item["snapshot"]), ensure_ascii=False, indent=2) if item else "暂无版本。")
+            restore.setEnabled(bool(item) and not item.get("current") and not self.current["deleted"])
+        versions.currentIndexChanged.connect(show)
+        show()
+        def apply():
+            item = versions.currentData()
+            if item and not item.get("current") and confirm(dialog, "恢复历史", "用选中版本恢复当前笔记？当前内容会进入历史版本，并生成新版本。"):
+                try:
+                    old = json.loads(item["snapshot"])
+                    self.current = self.store.save(old["title"], old["body"], old["category"], old["tags"], note_id, self.current["updated_at"])
+                    self.load_current()
+                    self.reload()
+                    dialog.accept()
+                except Exception as exc:
+                    error(dialog, exc)
+        restore.clicked.connect(apply)
+        layout.addWidget(restore)
+        dialog.exec()
+
+    def open_assistant(self):
+        if not self.guard():
+            return
+        from .ui_assistant import AssistantDialog
+        AssistantDialog(self).exec()
+
+    def show_sync_progress(self, event):
+        if self.closing or not self.sync_busy:
+            return
+        stage = str(event.get("stage", "后台同步"))
+        completed, total = event.get("completed", 0), event.get("total", 0)
+        self.sync_progress.setVisible(True)
+        if total > 0:
+            self.sync_progress.setRange(0, 100)
+            self.sync_progress.setValue(min(100, round(completed * 100 / total)))
+            self.progress_label.setText(f"{stage} · {completed / 1024:.0f}/{total / 1024:.0f} KiB")
+        else:
+            self.sync_progress.setRange(0, 0)
+            self.progress_label.setText(stage)
+
+    def open_settings(self):
+        from .ui_settings import SettingsDialog
+        SettingsDialog(self).exec()
+        self.configure_timer()
+        if self.settings_sync_pending:
+            self.statusBar().showMessage("设置已保存到本机，将在后台同步。", 7000)
+            QTimer.singleShot(0, self.flush_settings_sync)
+        if self.settings.get("repo"):
+            self.sync_status.setText("本地已保存" + (" · 后台检查中" if self.sync_busy else " · 云端按需同步"))
+        else:
+            self.sync_status.setText("本地优先 · 离线可用")
+
+    def flush_settings_sync(self):
+        if self.closing or not self.settings_sync_pending:
+            return
+        if self.sync_busy or QApplication.activeModalWidget() is not None:
+            QTimer.singleShot(500, self.flush_settings_sync)
+            return
+        self.settings_sync_pending = False
+        if self.settings_login_pending:
+            self.settings_login_pending = False
+            self.sync_busy = True
+            self.sync_progress.setVisible(True)
+            self.sync_progress.setRange(0, 0)
+            self.progress_label.setText("检查 GitHub 授权")
+            token = self.settings.secret("github_token")
+            from .network import Transport
+            from .sync import GitHub
+            client = GitHub(token, Transport(self.settings.get("github_proxy", "")))
+            settings = self.settings
+            def login():
+                value = client.login(preferred_repo=settings.get("repo"))
+                if self.closing:
+                    return value
+                settings.update(github_login=value["login"], repo=value["repo"])
+                return value
+            def done(value):
+                if self.closing:
+                    return
+                self.sync_busy = False
+                self.start_sync(automatic=True, check_remote=True)
+            def failed(message):
+                if self.closing:
+                    return
+                self.sync_busy = False
+                self.sync_progress.hide()
+                self.progress_label.setText("")
+                self.sync_status.setText("设置已本地保存 · GitHub 授权失败")
+                self.statusBar().showMessage(str(message), 15000)
+            self.jobs.submit_sync(login, done, failed)
+            return
+        self.start_sync(automatic=True, check_remote=True)
+
+    def configure_timer(self):
+        minutes = int(self.settings.get("sync_minutes", 5))
+        self.timer.start(minutes * 60_000) if minutes > 0 else self.timer.stop()
+
+    def startup_sync(self):
+        if self.closing or not self.startup_sync_pending:
+            return
+        if self.start_sync(automatic=True, check_remote=True):
+            self.startup_sync_pending = False
+        elif not self.closing and self.settings.get("repo"):
+            # Defer startup checking while a draft/modal/AI task is active; this is
+            # only a local eligibility check, not periodic remote polling.
+            QTimer.singleShot(1200, self.startup_sync)
+
+    def start_sync(self, checked=False, automatic=False, resolution=None, check_remote=False):
+        # Do not start background replacement while a modal preview/settings editor is open.
+        if self.closing or self.sync_busy or QApplication.activeModalWidget() is not None:
+            return False
+        if automatic and (self.sync_paused or not self.settings.get("repo")):
+            return False
+        if automatic and not check_remote and not self.sync_service.has_pending_changes():
+            return False
+        if not self.settings.get("repo"):
+            if not automatic:
+                error(self, "请先在设置中授权登录 GitHub。")
+            return
+        self.sync_service.reset_cancel()
+        self.sync_service.protected_ids = frozenset({self.current["id"]}) if self.current and self.dirty else frozenset()
+        self.sync_service.progress_callback = self.jobs.sync_progress.emit
+        self.sync_busy = True
+        self.sync_progress.setRange(0, 0)
+        self.sync_progress.setVisible(True)
+        self.progress_label.setText("检查版本")
+        self.sync_button.setText("↻   后台同步")
+        self.sync_button.setToolTip("同步在后台运行，仍可编辑、保存、搜索和管理笔记；可直接关闭。")
+        def finish():
+            if self.closing:
+                return
+            self.sync_busy = False
+            self.sync_progress.setVisible(False)
+            self.progress_label.setText("")
+            self.sync_button.setText("↻   立即同步")
+            self.sync_button.setToolTip("")
+        def done(result):
+            if self.closing:
+                return
+            finish()
+            self.sync_status.setText(result["message"])
+            self.statusBar().showMessage(result["message"], 12000)
+            if result["status"] == "conflict":
+                self.sync_paused = True
+                if automatic:
+                    return  # No repeated unattended popups.
+                box = QMessageBox(self)
+                box.setWindowTitle("同步冲突 · 数据尚未覆盖")
+                box.setText(result["message"])
+                box.setInformativeText("保留本地：先备份远端文件，再上传本地。\n保留远端：先备份本地，再下载远端。\n取消后自动同步暂停，直到下一次手动同步成功。")
+                local = box.addButton("保留本地", QMessageBox.ButtonRole.AcceptRole)
+                remote = box.addButton("保留远端", QMessageBox.ButtonRole.DestructiveRole)
+                cancel = box.addButton("暂不处理", QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(cancel)
+                box.exec()
+                choice = "local" if box.clickedButton() == local else "remote" if box.clickedButton() == remote else None
+                if choice:
+                    self.start_sync(resolution={**result, "choice": choice})
+                return
+            if result["status"] == "success":
+                self.sync_paused = False
+                self.configure_timer()
+                self.semantic = None
+                self.search_generation += 1
+                if result.get("notes_changed"):
+                    self.reload()
+                    if not self.dirty:
+                        self.load_current()
+                if result.get("local_changes_pending"):
+                    self.sync_status.setText("本地新修改已保留 · 稍后继续同步")
+                    QTimer.singleShot(2500, lambda: self.start_sync(automatic=True))
+                elif automatic and not result.get("notes_changed") and not result.get("config_conflict") and result.get("config_status") != "error":
+                    self.sync_status.setText("本地已保存 · 云端已是最新")
+                if result.get("config_conflict"):
+                    self.sync_status.setText("笔记已同步 · AI 配置冲突，请在设置中选择上传或恢复")
+                    if not automatic:
+                        error(self, "笔记已同步，但 AI 配置在两端均有变化。请到设置 → 大模型 API 明确选择上传本机或恢复云端。")
+        def failed(message):
+            if self.closing:
+                return
+            finish()
+            self.sync_status.setText("同步失败 · " + str(message))
+            self.statusBar().showMessage(str(message), 15000)
+            if not automatic:
+                error(self, message)
+        service = self.sync_service
+        self.jobs.submit_sync(lambda: service.run(resolution, background=resolution is None), done, failed)
+        return True
+
+    def export_backup(self):
+        if not self.guard():
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "导出完整笔记备份", f"拾页备份-{datetime.now():%Y%m%d}.db", "SQLite 数据库 (*.db)")
+        if path:
+            try:
+                if Path(path).resolve() == self.store.path.resolve():
+                    raise ValueError("请另选路径，不能覆盖正在使用的数据库。")
+                self.statusBar().showMessage("正在后台导出数据库备份…")
+                self.jobs.submit(lambda: self.store.export_database(Path(path)),
+                                 lambda value: self.statusBar().showMessage("备份已导出（不含 API 密钥和 GitHub Token）。", 10000),
+                                 lambda message: error(self, message))
+            except Exception as exc:
+                error(self, exc)
+
+    def import_backup(self):
+        if self.sync_busy or self.jobs.busy or not self.guard():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择拾页数据库备份", "", "SQLite 数据库 (*.db)")
+        if not path:
+            return
+        if not confirm(self, "恢复整库备份", "恢复将替换当前全部笔记、回收站和历史版本。当前数据库会先自动备份。恢复后暂停自动同步，请手动同步并检查冲突，避免覆盖其他设备。继续？"):
+            return
+        try:
+            source = Path(path)
+            self.store.validate_database(source)
+            self.store.replace(source.read_bytes(), "before-restore")
+            self.current = None
+            self.semantic = None
+            self.sync_paused = True
+            self.search_generation += 1
+            self.load_current()
+            self.reload()
+            self.sync_status.setText("已恢复备份 · 自动同步暂停，请手动同步")
+        except Exception as exc:
+            error(self, exc)
+
+    def closeEvent(self, event):
+        foreground = getattr(self.jobs, "has_foreground_work", self.jobs.busy and not self.sync_busy)
+        if self.sync_busy and not foreground:
+            if not self.guard(auto_ai=False):
+                event.ignore()
+                return
+            # Network workers are daemon threads. Do not wait for a socket timeout,
+            # query settings/store locks, or show a blocking warning on this path.
+            self.closing = True
+            self.startup_sync_pending = False
+            self.timer.stop()
+            self.body.render_timer.stop()
+            self.usage_timer.stop()
+            self.sync_service.cancel()
+            self.jobs.abandon_sync()
+            event.accept()
+        elif self.jobs.busy:
+            error(self, "仍有 AI 或其他后台操作正在进行，请完成后再退出。")
+            event.ignore()
+        elif self.guard():
+            if self.jobs.busy:
+                self.statusBar().showMessage("笔记已保存，正在完成后台分类；完成后请再次关闭。", 15000)
+                event.ignore()
+            else:
+                self.closing = True
+                self.startup_sync_pending = False
+                self.timer.stop()
+                self.body.render_timer.stop()
+                self.usage_timer.stop()
+                event.accept()
+        else:
+            event.ignore()

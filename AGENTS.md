@@ -1,0 +1,72 @@
+# 项目协作说明
+
+## 范围与约定
+- 项目根目录为本文件所在目录；个人桌面 AI 记事本「拾页 · AI Notes」，不初始化 Git 仓库，不自动提交或推送。
+- 优先支持 Windows，交付不依赖目标机 Python/Node 环境的便携版和向导安装版；安装默认位置为 `D:\software` 下的软件目录，并创建快捷方式。
+- 正式源代码、必要测试及构建脚本纳入版本管理准备；构建工具、虚拟环境、缓存、发布包统一在 `local-only/`。代理临时实验在根目录 `.agent-artifacts/`，两者均须忽略。
+- README 和使用文档面向使用者；开发与维护知识集中在本文件，避免过程日志。
+
+## 数据与权限边界
+- 离线笔记录入、浏览和关键词搜索不依赖 AI 或 GitHub。
+- GitHub 授权不得写入日志、笔记数据库、云端或版本管理内容。用户于 2026-12-02 明确选择跨设备仅靠 GitHub 授权恢复 AI 配置：允许将 AI API Key 与地址/模型存放在原私有仓库的独立配置文件（可读取且会进入 Git 历史），设置页和用户文档须显著提示。密钥本机仍用 DPAPI，不写源码或日志。
+- AI 只能使用本应用提供的笔记数据；不得执行模型返回的 SQL、代码、系统命令或任意文件操作。对话整理写入先预览确认；保存时自动分类可设免确认，仅改分类和标签。用户留空标题表示允许AI自动命名，不受分类开关影响，手填标题不得自动改写；所有异步写保留历史及版本校验，失败保留已存数据。
+- 彻底删除仅明确用户操作：仅回收站、前置确认、整批一次备份，删除正文/历史及不再被剩余正文或历史引用的图片；不清除既有备份或GitHub历史，不宣称安全擦除。AI apply/organize不允许触发删除。
+- 整库同步须有冲突检测、写入前备份与并发保护，不静默覆盖分叉数据。
+- 构建测试只使用隔离的测试数据，不触碰真实用户笔记，不实际发布到 GitHub，也不调用收费大模型接口。
+
+## 技术栈与入口
+- Python 3.12+ / PySide6 6.8.3 / 标准库 sqlite3、urllib。`main.py` 初始化数据目录、QLockFile 单实例、Settings、Store、MainWindow；用 PyInstaller onedir 打包 Windows x64，不依赖 WebView。
+- `shiye/ui_main.py` 主界面及同步调度；`ui_settings.py` API/GitHub 设置；`ui_assistant.py` 限定范围的对话；`ui_common.py` 工作线程回调与确认预览。GUI 操作只能在 Qt 主线程做，网络在 Jobs 工作线程做。
+- `store.py` CRUD/置顶/历史/PNG图片/快照/备份/AI 事务，schema user_version=2（兼容读入v1并迁移；1.2–1.8本地schema不变）；`sync.py` GitHub协议与笔记、AI配置独立状态机；`ai.py` classify/enrich自动标题及结果白名单；`config.py` 设置/DPAPI/配置迁移；`network.py` HTTPS及无重定向传输。
+- history.seq仅全库内部流水号，UI用history().version与version(note_id)=历史数+1，各笔记从1独立计数，显示当前及最近100历史，不重写旧data/digest。
+- Store.list(summary=True)用于主列表/助手选择列表，SQL只返回正文前400字符；搜索WHERE仍匹配完整body，AI发起后get完整所选内容，禁止把摘要当AI全文。分类distinct查询避免另读全库。相同归一化标题/正文/分类/标签保存或AI建议不写历史/mtime，不制造同步dirty，仍先执行乐观锁。
+- Store.bulk(ids, action, expected)支持trash/restore/pin/unpin/purge；BEGIN IMMEDIATE后校验全部ID/视图/expected，单事务；no-op不写历史。purge备份失败全不删，共享与其他历史图片须保护。默认标题去常见Markdown标记及空白规范化前24字符。
+- 主列表ExtendedSelection，Ctrl/Shift及Ctrl+A原生支持；全选仅当前筛选结果，刷新按ID保留选择。setCurrentItem必须传NoUpdate，不可破坏多选；guard前捕获ID，不能在重建后解引用旧QListWidgetItem。Delete快捷键只绑定列表并触发确认，不能全局截走正文删除键。批量操作expected绑定用户看到的updated_at，编辑草稿先guard再刷新当前项版本。
+- 长文性能：输入changed只能document.characterCount/blockCount，不能每键toPlainText复制全文。隐藏preview不setMarkdown；>30k字/>600blocks/密集表格/超长行走分页（12k字/150行/180cells每页），只排当前页，完整源码不截断，超大fence可纯文本页。单页排版禁中间layout，用完恢复。setPlainText短Markdown才自动preview，长文源码初始。
+- MainWindow.save_note长文>20k异步SQLite commit，保存中保留原稿、短暂只读直到确认，失败原稿不清。保存成功不要load_current再清空（会反复排长文）；只新建空白一次。guard遇saving_note不能继续导航/退出，async完成后用户再操作，禁止把调度成功误当落库完成。
+- `theme.py` normalize_theme/style_for/palette_for支持light/dark，默认light且非法值回light，STYLE/dark_palette仅旧兼容别名。main.py按本机Settings.theme给app，MainWindow也显式设；Settings外观保存立即apply_theme。NoteEditor默认light，set_theme不setPlainText、不丢sourcecursor/selection/undo/revision/草稿图片/分页；hidden只改样式+失效cache，visible仅当前boundedpage重排保scroll。Qt repolish可恢复旧隐式palette，editor受保护PaletteChange/StyleChange需维持当前theme。theme是本机偏好不扩云协议。
+- 布局自1.8按用户要求恢复1.5经典外观：200px深青sidebar，light默认亮工作区；左栏新建/全部/回收/AI/同步/存储/设置，header_panel仅heading/列表折叠/备份/恢复，无topbar。列表约355px，正文伸缩，Ctrl+\\折叠保草稿选择并还原宽。classic样式只覆盖widgets，不能回滚后台同步、长文、容量或主题API。storage每30秒stat及reload刷新，详情后台聚合；底部同步进度保留，sidebar状态wordwrap。
+- `storage_usage.py` SQL聚合非BLOB明文，file扫描锁外；逻辑text/image/history与物理库不能重复相加，backup/cache/aux分桶，symlink/junction跳过，hardlink去重（Windows DirEntry.stat ino0需Path.stat），磁盘free另列，不显示伪GitHub余量。Store.export_database用sqlite backup API写同目录临时文件+原子rename，backup也复用，不通过全库bytes以支持超cap本机备份；UI导出worker。 
+- `editor.py` NoteEditor组合Markdown源码/预览，正文11.5pt、160%行高、24px阅读边距，标题/段落/列表/引用/代码块/表格用QTextBlockFormat及原生frame实际排版，不依赖Qt不支持的CSS。相同内容跳过重排，重排保阅读位置，跨笔记setPlainText重置preview cursor及滚动（仅setValue(0)会被隐藏tab显示时尾部cursor拉到底）。图片草稿内存、SHA白名单资源和NoHTML必须保留。
+- 用户已选择 OpenAI 兼容协议，不擅自改用 Claude SDK。模型不预设：用户从 `/models` 拉取或手填；调用 `/chat/completions`，返回 JSON。语义搜索用完整笔记分批重排，不使用 embeddings；输入超限明确报错，不截断。
+- GitHub 使用 PAT，默认复用当前账号私有 `ai-notes`，同账号优先复用已有repo设置；已知repo无权限/404不得另起版本号仓库。不是OAuth浏览器流程；AI写入只能create/update，合并新建保留原文、禁删，更新绑定原updated_at。
+
+## 数据与同步不变量
+- 便携版由 EXE 同目录 `portable.flag` 标记，数据在 `data/`；安装版在 `%LOCALAPPDATA%/ShiyeNotes`；开发/测试可用 `SHIYE_DATA_DIR` 隔离，禁止指向真实笔记做测试。
+- notes.db 含文字/置顶/图片/历史，`settings.json` 仅非秘密偏好及配置同步版本，`secrets.bin` Windows DPAPI（绑定 Windows 用户），`sync-state.json` 本机笔记基线。云端单独 `ai-config.json` 使用版本化白名单含AI Key，不含GitHub Token；不上传本机基线/备份/完整settings。非 Windows 密钥仅内存保存，跨平台打包未验证。
+- v1启动先备份再事务升级（notes.pinned、images表），远端v1在临时库迁移再替换；全未置顶且无图时digest兼容v1基线，不能因结构升级误判数据分叉。使用1.1后其他设备也应升级，旧版不能读新库。
+- 图片以SHA256作ID、PNG BLOB入库，images与笔记同事务，未保存草稿图片不得提前落库；单图8MiB、2400万像素，IHDR及hash后端校验，GUI解码前尺寸预检，历史图片不自动回收。
+- Store 用 RLock 与每次操作的短连接；`sqlite3.Connection` 上下文不会关闭连接，必须显式 close（Windows 替换数据库前尤其重要）。快照用 backup API，替换前完整校验 schema 顺序/类型/约束、笔记和历史数据，再备份并原子替换。
+- 分块请求最多4个daemon worker并发，tree/commit/ref协调线程串行；取消不join阻塞socket。metadata→upload复用本run parent snapshot，无重复GET；manifest为权威，仅legacy迁移时删notes.db，旧客户端后来再写notes.db不自动采用。GitHub.upload_config发密钥前必须清repo-cache并再verifyprivate，不能为省请求跳过该敏感边界。
+- `chunked.py` 远端256KiB内容寻址块、notes-manifest.json；本地仍SQLite，GitHub.configure_storage(root,snapshot_provider)仅实际Sync启用分块，默认legacy低层接口保留协议测试兼容。metadata固定HEAD，legacy读取notes.db，新上传一个GitData tree/commit+non-force ref原子发布所有块与manifest，删除current tree不再引用的父版块及旧notes.db，历史保留。不force、不跨HEAD拼块，块/full sha256及Git blob SHA1均验证。
+- 容量自1.6：本地save无旧45MiB库总量门槛；MAX_DATABASE_BYTES=512MiB仅同步/导入安全cap，MAX_MANIFEST_BYTES=1MiB可容2048chunks；CHUNK_SIZE256KiB及format1不变。旧legacy单文件仍45MiB读取保护，与GitHub100MiB单文件API阈值分开；新上传走分块。512不是GitHub配额、不宣称无限或整512真实运行验收。所有设备需1.6才能收>45MiB。
+- 单篇MAX_NOTE_BYTES=32MiB=title/body/category/tags UTF8+distinct正文图片实际BLOB长度，SQL length不拉图到Python；正文50万字、单图8MiB保持。Store.save/apply/validate current+history同规则，失败图片/历史整事务回滚，历史累计不受单篇合计约束。大于512仍可本机记/流式备份，但受限导入不能恢复大于512，须明确告知。
+- 同步比较逻辑digest与manifest SHA；1.3后远端格式需新版，不让旧1.2混写。覆盖前备份、分叉确认、三方合并与取消边界均保留。
+- `reconcile.py` 三方合并纯快照：Sync.run(background=True)上传开始前捕获snapshot，网络期间CRUD照常入库，下轮上传新改动。sync-base.db/json存共同版本，下载remote/base/local在独立目录merge，短锁CAS/重试3次后替换。不同note自动合并；同id分叉保local原id并remote活动冲突副本，保历史/图片。protected_ids防未存草稿被remote覆盖，UI textChanged更新frozenset，worker不得读Qt。下载后基线设remote digest而非merged，merged新改动仍pending。
+- Sync.has_pending_changes为UI快门，仅stat和小配置hash；clean-local.json持久已确认文件指纹，重启相同数据也不snapshot/digest；cache失效保守后台检查。启动/手动查远端，空闲不轮询。remote-checkpoint.json存已校验rawmanifest/GitSHA/head/tree，仅current ref匹配复用；每run重新verifyprivate，正常no-op2GET(repo/ref)，同head config已确认且摘要未变则跳过配置请求。
+- 同步期间UI不锁读写，done无notes_changed不reload，dirty不load_current；允许AI/分类和bulk并行，所有写仍expected保护。Jobs.submit_sync daemon，关闭先guard(auto_ai=False)保存草稿再cancel/abandoncallbacks，AI前台仍等待。网络仅示低干扰后台标识不弹启动成功窗。同步中禁止换账号、整库恢复和并行云配置写；可保存本机设置下轮处理。
+- 上传前pending-sync.json存repo/digest/oldsha，无token/key；回执取消/失败下次按远端完整内容逻辑hash确认才能恢复共同基线，mismatch保留冲突。所有网络前后及local write/replace/baseline/import前cancel检查，Store原子操作不可中途强杀。下载校验再备份替换，网络绝不持store/settings锁。
+- 重新选择助手笔记范围清空对话上下文；模型不能访问未选笔记。手动分类建议及对话整理需确认；自动分类可设免确认，自动标题仅留空时生成。enrich一次可生成标题及分类，取消分类预览仍可应用标题；关自动分类不关闭自动命名。异步更新绑定保存版本，不覆盖后改的标题/正文/新草稿。保存后新建空白，guard保存不新建；退出若guard启动后台AI需暂缓退出，避免线程引用已销毁GUI。
+- 配置v2：ai-config.json六AI字段+preferences={sync_minutes,sync_ai_config}，允许AI全空同步偏好；v1完整AI仍严格读且digest保持原值，configs_equivalent仅用于迁移，不代替CAS。偏好变化dirty/revision；proxy/PAT不dirty。PAT、repo/login、设备代理、路径、基线不上传，不因“所有设置”泄露授权。旧配置等价时升级v2，新设备默认空配置优先恢复remote。
+- 保存设置本机写后立即accept，以main.settings_sync_pending排队后台；首次填写Token也可后台授权，不在模态设置页等待。Settings.export/import/mark_ai_config_changed和Sync.sync_config/prepare/resolve_config接口保留，仍只处理配置；跨账号key必须显式重新绑定。进度通过Jobs.sync_progress回主线程，完成块bytes/total可计算比例，版本检查/commit未知总量busy，不提前宣称全任务完成。
+- `network.py` Transport(proxy_url)仅HTTP/HTTPS代理，''系统/环境、direct直连，拒绝凭据/SOCKS/PAC；保TLS校验/无跨host重定向，用thread-local opener。github_proxy仅本机不随AI配置导出，GitHub真实请求20s/fake签名不加timeout。设置网络页匿名test_connection仅官方/meta/rate_limit，无Token笔记；错误分类timeout/refused/TLS/DNS/HTTP并脱敏，403有响应不是超时且不等于Token失效。
+- 浏览器入口只打开官方GitHub登录/Token创建页，不等于OAuth回调。用户没有提供OAuth Client ID；不能直接用账号密码调用GitHub API，不收集密码、不借用其他应用ID。以后补OAuth须用本产品注册标识。
+
+## 运行、测试与构建
+```bat
+python -m venv local-only\venv
+local-only\venv\Scripts\python.exe -m pip install --cache-dir local-only\pip-cache -r requirements.txt
+local-only\venv\Scripts\python.exe -B main.py
+local-only\venv\Scripts\python.exe -B -m unittest discover -s tests -v
+build-portable.cmd
+build-installer.cmd
+```
+- 两个根 CMD 可独立构建，各自 `--check` 只做静态检查，不构建。构建前需要上述开发依赖（最终用户不需要）。不自动下载工具。
+- Inno Setup 6 ISCC 定位顺序支持 ISCC_PATH、PATH、注册表、`local-only/tools/InnoSetup6/ISCC.exe` 与常见路径；没有则清晰报错。不得在无授权情况下下载执行安装器或改全局配置。此开发机编译器是用户授权后从官网所链官方 GitHub release 安装到项目 local-only，不能假设其他电脑已有。
+- `scripts/build_windows.py` 构建编排，`generate_icon.py` 从原创设计生成 ICO；`packaging/shiye.spec` 显式排除无关 Qt；`shiye.iss` 中文/英文安装向导，`ChineseSimplified.isl` 保留上游署名。版本号目前在 `shiye/__init__.py`、构建脚本、spec 和 iss 均为 1.8.0，升级时保持一致，保持安装器AppId不变。
+- 包输出 `local-only/release/ShiyeNotes-1.8.0-windows-x64-portable.zip`、`ShiyeNotes-1.8.0-windows-x64-setup.exe`。构建目录在 local-only/build，各模式隔离；清理前审查目标，绝不能删除真实 portable data。
+- Windows Qt测试真实显示窗口，隔离.agent-artifacts；373项含经典sidebar恢复/最小宽/列表折叠、亮深主题13及已有存储、网络、长文、设置同步。test_toolbar_theme保留文件名但断言现sidebar/header_panel，不再要求顶部导航，防复制旧布局约定。Windows目录handle暂态占用tests.fs_helpers有限重试失败仍抛，不忽略功能失败。
+- Git Bash 调cmd需 `MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c 'D:\yang.xie\workspace\notebook\build-portable.cmd'`（使用当前项目真实绝对路径，installer同理）；否则MSYS可能转换 /c 导致只打开提示符，或cmd未继承预期cwd。exit0不代表构建，必须检查实际发布文件及构建输出。
+- 2026-12-03 v1.8经典布局对照隔离启动1.5.0发布包和截图核对，backend/schema/config未回退；373项完整回归复跑通过，定向23项通过，两类根脚本构建成功。最终ZIP解压EXE验证列表折叠恢复/存储窗口、授权长文保存回读、网络阻塞继续保存且约0.74s退出、批量回收恢复/purge及备份通过。源码窗口亮深切换通过；发布EXE外观页UIA模态驱动超时，不能记为发布主题切换通过。真实GitHub/收费AI/跨实体设备及安装卸载未验收。
+- UI 回归注意：guard() 可能保存并重建 QListWidget，旧 QListWidgetItem 将被销毁，必须在 guard 前保存 ID，不能 guard 后解引用旧 item。
+- Qt/PySide6 使用 LGPL v3 动态库分发，源码入口、许可证和替换权说明见 THIRD-PARTY-NOTICES.md；许可证随包保留。程序未商业签名。
