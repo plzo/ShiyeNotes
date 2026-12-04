@@ -2,18 +2,20 @@ from __future__ import annotations
 
 import hashlib
 import re
+from bisect import bisect_right
 from pathlib import Path
 from typing import NamedTuple
 
 from PySide6.QtCore import QByteArray, QBuffer, QEvent, QIODevice, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QImage, QImageReader,
                            QKeySequence, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor,
-                           QTextDocument, QTextFormat, QTextFrameFormat, QTextLength)
+                           QTextDocument, QTextFormat, QTextFrameFormat, QTextImageFormat, QTextLength)
 from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel, QMessageBox,
-                               QPlainTextEdit, QPushButton, QTabWidget, QTextBrowser,
+                               QPlainTextEdit, QPushButton, QSplitter, QTabWidget, QTextBrowser,
                                QVBoxLayout, QWidget)
 
 from .theme import normalize_theme
+from .math_markdown import math_markdown
 
 IMAGE_ID = re.compile(r"^[a-f0-9]{64}$")
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -98,9 +100,27 @@ def preview_pages(text):
             cells += unit_cells
 
     lines = text.splitlines(keepends=True)
+    line_offsets = []
+    offset = 0
+    for line in lines:
+        line_offsets.append(offset)
+        offset += len(line)
+    # Keep a bounded display formula together at page boundaries, just like a
+    # fenced code unit. Source page slices still concatenate byte-for-byte.
+    from .math_markdown import math_spans
+    display_spans = {bisect_right(line_offsets, span.start) - 1: span
+                     for span in math_spans(text) if span.display}
     index = 0
     while index < len(lines):
         line = lines[index]
+        formula = display_spans.get(index)
+        if formula is not None:
+            end = index + 1
+            while end < len(lines) and line_offsets[end] < formula.end:
+                end += 1
+            add(''.join(lines[index:end]), end - index)
+            index = end
+            continue
         opening = FENCE_START.match(QUOTE_PREFIX.sub("", line).rstrip("\r\n"))
         # Backticks inside a backtick fence's info string are not a fence.
         if opening and not (opening[1][0] == "`" and "`" in opening[2]):
@@ -218,6 +238,12 @@ class NotePreview(QTextBrowser):
     def __init__(self, images, parent=None):
         super().__init__(parent)
         self.images = images
+        self.math_images = {}
+        self._math_cache = {}
+        self._math_cache_pixels = 0
+        self.math_errors = 0
+        self.math_rendered_count = 0
+        self.math_skipped_count = 0
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
         self.anchorClicked.connect(self.open_link)
@@ -234,6 +260,61 @@ class NotePreview(QTextBrowser):
         self._colors = DOCUMENT_COLORS[normalize_theme(name)]
         set_editor_palette(self, self._colors)
         self.setStyleSheet(text_surface_style("QTextBrowser", self._colors))
+
+    def set_math_markdown(self, text, *, text_color=None):
+        """Native Markdown plus local generated formula images; source is untouched."""
+        from .math_render import MathSyntaxError, render_math
+        document = self.document()
+        self.math_images = {}
+        self.math_errors = 0
+        self.math_rendered_count = 0
+        from .math_markdown import math_spans, MAX_FORMULAS_PER_PAGE
+        self.math_skipped_count = max(0, len(math_spans(text)) - MAX_FORMULAS_PER_PAGE)
+        prepared, placeholders = math_markdown(text)
+        page_pixels = 0
+        document.setMarkdown(prepared, QTextDocument.MarkdownFeature.MarkdownDialectGitHub | QTextDocument.MarkdownFeature.MarkdownNoHTML)
+        if text_color is not None:
+            cursor = QTextCursor(document)
+            cursor.select(QTextCursor.SelectionType.Document)
+            color_format = QTextCharFormat()
+            color_format.setForeground(QColor(text_color))
+            cursor.mergeCharFormat(color_format)
+        for token, span in placeholders:
+            cursor = document.find(token)
+            if cursor.isNull():
+                continue
+            key = (span.expression, self._colors['text'], BODY_POINTS, span.display)
+            try:
+                rendered = self._math_cache.get(key)
+                if rendered is None:
+                    rendered = render_math(span.expression, color=self._colors['text'],
+                                           point_size=BODY_POINTS + (1.5 if span.display else 0))
+                    pixels = rendered.image.width() * rendered.image.height()
+                    if len(self._math_cache) >= 128 or self._math_cache_pixels + pixels > 8_000_000:
+                        self._math_cache.clear()
+                        self._math_cache_pixels = 0
+                    self._math_cache[key] = rendered
+                    self._math_cache_pixels += pixels
+                pixels = rendered.image.width() * rendered.image.height()
+                if page_pixels + pixels > 16_000_000:
+                    raise MathSyntaxError('当前页公式图像预算已用完。')
+                page_pixels += pixels
+                identity = hashlib.sha256(repr(key).encode()).hexdigest()
+                url = QUrl('shiye-math:' + identity)
+                self.math_images[identity] = rendered.image
+                document.addResource(QTextDocument.ResourceType.ImageResource, url, rendered.image)
+                image_format = QTextImageFormat()
+                image_format.setName(url.toString())
+                image_format.setWidth(rendered.width)
+                image_format.setHeight(rendered.height)
+                image_format.setToolTip(span.expression)
+                image_format.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignMiddle)
+                cursor.insertImage(image_format)
+                self.math_rendered_count += 1
+            except MathSyntaxError:
+                self.math_errors += 1
+                cursor.insertText(text[span.start:span.end])
+        self.format_markdown()
 
     @staticmethod
     def _is_code(block):
@@ -451,6 +532,10 @@ class NotePreview(QTextBrowser):
     def loadResource(self, kind, url):
         # Never resolve Markdown/HTML image URLs against the filesystem or network.
         value = url.toString()
+        if kind == QTextDocument.ResourceType.ImageResource and value.startswith('shiye-math:'):
+            identity = value[len('shiye-math:'):]
+            if IMAGE_ID.fullmatch(identity):
+                return self.math_images.get(identity, QByteArray())
         if kind == QTextDocument.ResourceType.ImageResource and value.startswith("shiye-image:"):
             image_id = value[len("shiye-image:"):]
             if IMAGE_ID.fullmatch(image_id):
@@ -526,6 +611,13 @@ class NoteEditor(QWidget):
         self._pages = []
         self._page_index = 0
         self._large_document = False
+        self.preview_mode = "pages"
+        self.split_mode = False
+        self._page_offsets = [0]
+        self._syncing_scroll = False
+        self._switching_layout = False
+        self._rendering = False
+        self._single_render_requested = False
         self._loading = False
         self._theme = None
         layout = QVBoxLayout(self)
@@ -536,10 +628,11 @@ class NoteEditor(QWidget):
         self.help_text = QLabel("Markdown 自动排版 · 支持直接粘贴截图或图片")
         self.help_text.setObjectName("muted")
         tools.addWidget(self.help_text, 1)
+        self.help_text.hide()
         self.image_button = QPushButton("插入图片")
+        self.image_button.setFixedHeight(28)
         self.image_button.clicked.connect(self.choose_images)
-        tools.addWidget(self.image_button)
-        layout.addLayout(tools)
+        self.image_button.hide()  # Pasting remains available; no toolbar height is reserved.
         self.tabs = QTabWidget()
         self.source = PasteEditor()
         self.source.setObjectName("body")
@@ -552,7 +645,15 @@ class NoteEditor(QWidget):
         self.preview.setObjectName("notePreview")
         self.tabs.addTab(self.source, "编辑 Markdown")
         self.tabs.addTab(self.preview, "排版预览")
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.hide()
+        self.split_button = QPushButton("左右对照")
+        self.split_button.setCheckable(True)
+        self.split_button.setAutoDefault(False)
+        self.split_button.toggled.connect(self.set_split_mode)
+        self.tabs.setCornerWidget(self.split_button, Qt.Corner.TopRightCorner)
         layout.addWidget(self.tabs, 1)
+        layout.addWidget(self.splitter, 1)
         self.page_tools = QWidget()
         page_layout = QHBoxLayout(self.page_tools)
         page_layout.setContentsMargins(0, 0, 0, 0)
@@ -560,6 +661,15 @@ class NoteEditor(QWidget):
         self.page_hint = QLabel("长文分段预览，正文完整保留")
         self.page_hint.setWordWrap(True)
         page_layout.addWidget(self.page_hint, 1)
+        self.mode_button = QPushButton("切换单页")
+        self.mode_button.setAutoDefault(False)
+        self.mode_button.clicked.connect(self.toggle_preview_mode)
+        page_layout.addWidget(self.mode_button)
+        self.refresh_button = QPushButton("刷新单页")
+        self.refresh_button.setAutoDefault(False)
+        self.refresh_button.clicked.connect(self.refresh_single_preview)
+        self.refresh_button.hide()
+        page_layout.addWidget(self.refresh_button)
         self.previous_page = QPushButton("上一页")
         self.previous_page.clicked.connect(lambda: self.change_page(-1))
         page_layout.addWidget(self.previous_page)
@@ -579,10 +689,16 @@ class NoteEditor(QWidget):
         self.source.pasted.connect(self.after_paste)
         self.source.imagePasted.connect(self.paste_images)
         self.tabs.currentChanged.connect(self.tab_changed)
+        self.scroll_timer = QTimer(self)
+        self.scroll_timer.setSingleShot(True)
+        self.scroll_timer.setInterval(75)
+        self.scroll_timer.timeout.connect(self._sync_from_source)
+        self.source.verticalScrollBar().valueChanged.connect(self._source_scrolled)
+        self.preview.verticalScrollBar().valueChanged.connect(self._preview_scrolled)
         self.preview.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self._updating_palette = False
         self._theme_widgets = (self, self.source, self.preview, self.image_button,
-                               self.previous_page, self.next_page)
+                               self.previous_page, self.next_page, self.mode_button, self.refresh_button, self.split_button)
         for widget in self._theme_widgets:
             widget.installEventFilter(self)
         self.set_theme("light")
@@ -620,18 +736,151 @@ class NoteEditor(QWidget):
             f"QTabBar::tab:hover {{color:{colors['text']}; background:{colors['button']};}}")
         for label in (self.help_text, self.page_hint, self.page_number):
             label.setStyleSheet(f"color:{colors['muted']};")
-        for button in (self.image_button, self.previous_page, self.next_page):
+        for button in (self.image_button, self.previous_page, self.next_page, self.mode_button, self.refresh_button, self.split_button):
             set_editor_palette(button, colors)
             button.setStyleSheet(compact_button_style(colors))
         # Page text/indexing and draft images remain reusable. Only the rendered
         # native formats are stale; hidden previews must not parse even one page.
         self._rendered_text = None
         self._rendered_revision = -1
-        if self.tabs.currentIndex() == 1 and self.isVisible():
+        if self._preview_visible():
+            if self.preview_mode == "single" and self._is_large():
+                self._single_render_requested = False
             self.render()
+
+    def _preview_visible(self):
+        return self.isVisible() and (self.split_mode or self.tabs.currentIndex() == 1)
+
+    def set_split_mode(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self.split_mode or self._switching_layout:
+            return
+        self.render_timer.stop()
+        self.scroll_timer.stop()
+        cursor = QTextCursor(self.source.textCursor())
+        source_v = self.source.verticalScrollBar().value()
+        source_h = self.source.horizontalScrollBar().value()
+        preview_v = self.preview.verticalScrollBar().value()
+        self._switching_layout = True
+        self._syncing_scroll = True
+        try:
+            self.split_mode = enabled
+            self.split_button.blockSignals(True)
+            self.split_button.setChecked(enabled)
+            self.split_button.setText("退出对照" if enabled else "左右对照")
+            self.split_button.blockSignals(False)
+            if enabled:
+                # Move the same documents/widgets; never clone/reset the source.
+                self.tabs.removeTab(self.tabs.indexOf(self.preview))
+                self.tabs.removeTab(self.tabs.indexOf(self.source))
+                self.splitter.addWidget(self.source)
+                self.splitter.addWidget(self.preview)
+                self.source.show()
+                self.preview.show()
+                self.splitter.setSizes([max(1, self.width() // 2)] * 2)
+                self.splitter.show()
+                # The empty tab bar retains the mode button without a third
+                # source copy or a hidden page owning one of the editors.
+                self.tabs.setMaximumHeight(self.split_button.sizeHint().height() + 8)
+            else:
+                self.tabs.setMaximumHeight(16777215)
+                self.tabs.addTab(self.source, "编辑 Markdown")
+                self.tabs.addTab(self.preview, "排版预览")
+                self.tabs.setCurrentIndex(0)
+                self.splitter.hide()
+            self.source.setTextCursor(cursor)
+            self.source.verticalScrollBar().setValue(source_v)
+            self.source.horizontalScrollBar().setValue(source_h)
+            self.preview.verticalScrollBar().setValue(preview_v)
+        finally:
+            self._syncing_scroll = False
+            self._switching_layout = False
+        if enabled:
+            self.render()
+            self.scroll_timer.start()
+        else:
+            self.page_tools.hide()
+        self.source.setFocus()
+
+    def toggle_preview_mode(self):
+        self.set_preview_mode("single" if self.preview_mode == "pages" else "pages")
+
+    def set_preview_mode(self, mode):
+        if mode not in ("pages", "single"):
+            raise ValueError("预览模式必须为 pages 或 single。")
+        if mode == self.preview_mode:
+            return True
+        if mode == "single" and self._is_large():
+            answer = QMessageBox.question(
+                self, "整篇单页预览", "单页会排版完整正文，大文档可能耗时并暂时无响应。\n"
+                "分页模式更流畅；单页编辑后需手动刷新，正文不会截断。是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        self.render_timer.stop()
+        self.preview_mode = mode
+        self._single_render_requested = mode == "single"
+        self._rendered_text = None
+        self._rendered_revision = -1
+        self.render(reset_scroll=True)
+        return True
+
+    def refresh_single_preview(self):
+        self._single_render_requested = True
+        self.render(reset_scroll=False)
+
+    def _source_scrolled(self, *_):
+        if self.split_mode and self._preview_visible() and not self._syncing_scroll and not self._rendering:
+            self.scroll_timer.start()
+
+    def _sync_from_source(self):
+        if (not self.split_mode or not self._preview_visible() or self._syncing_scroll or
+                self._pages_revision != self.source.document().revision()):
+            return
+        self._syncing_scroll = True
+        try:
+            position = self.source.firstVisibleBlock().position()
+            if self.preview_mode == "pages" and self._page_offsets:
+                index = min(len(self._pages) - 1, max(0, bisect_right(self._page_offsets, position) - 1))
+                if index != self._page_index:
+                    self._page_index = index
+                    self.render(reset_scroll=True)
+                start, end = self._page_offsets[index:index + 2]
+                ratio = (position - start) / max(1, end - start)
+            else:
+                scrollbar = self.source.verticalScrollBar()
+                ratio = scrollbar.value() / max(1, scrollbar.maximum())
+            target = self.preview.verticalScrollBar()
+            target.setValue(round(max(0, min(1, ratio)) * target.maximum()))
+        finally:
+            self._syncing_scroll = False
+
+    def _preview_scrolled(self, value):
+        if (not self.split_mode or not self._preview_visible() or self._syncing_scroll or self._rendering or
+                self._pages_revision != self.source.document().revision()):
+            return
+        self.scroll_timer.stop()
+        self._syncing_scroll = True
+        try:
+            scrollbar = self.preview.verticalScrollBar()
+            ratio = value / max(1, scrollbar.maximum())
+            target = self.source.verticalScrollBar()
+            if self.preview_mode == "pages":
+                start, end = self._page_offsets[self._page_index:self._page_index + 2]
+                position = round(start + (end - start) * ratio)
+                block = self.source.document().findBlock(min(position, self.source.document().characterCount() - 1))
+                # QPlainTextEdit's scroll units are source display lines; this is
+                # approximate for wrapped lines, exact for unwrapped plain code.
+                target.setValue(block.firstLineNumber())
+            else:
+                target.setValue(round(ratio * target.maximum()))
+        finally:
+            self._syncing_scroll = False
 
     def closeEvent(self, event):
         self.render_timer.stop()
+        self.scroll_timer.stop()
         super().closeEvent(event)
 
     def image(self, image_id):
@@ -654,27 +903,36 @@ class NoteEditor(QWidget):
         elif (self.source.lineWrapMode() != QPlainTextEdit.LineWrapMode.NoWrap
               and self.source.textCursor().block().length() > LONG_LINE_CHARS):
             self.source.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        if self.tabs.currentIndex() == 1 and self.isVisible():
-            self.render_timer.start(650 if self._is_large() else 160)
+        if self._preview_visible():
+            if self.preview_mode == "single" and self._is_large():
+                # A deliberate whole-document render must not repeat on every
+                # debounce after edits. Keep the last result until explicit refresh.
+                self.render_timer.stop()
+                self._single_render_requested = False
+                self._update_page_tools()
+            else:
+                self.render_timer.start(650 if self._is_large() else 160)
         else:
             self.render_timer.stop()
 
     def tab_changed(self, index):
-        if self._loading:
+        if self._loading or self._switching_layout:
             return
-        if index == 1:
+        if index == 1 or self.split_mode:
             self.render()
         else:
             self.render_timer.stop()
+            self.scroll_timer.stop()
             self.page_tools.hide()
 
     def hideEvent(self, event):
         self.render_timer.stop()
+        self.scroll_timer.stop()
         super().hideEvent(event)
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self.tabs.currentIndex() == 1:
+        if self._preview_visible():
             self.render_timer.start(650 if self._is_large() else 160)
 
     def _prepare_pages(self):
@@ -685,76 +943,107 @@ class NoteEditor(QWidget):
         if text != self._preview_source:
             self._large_document = needs_paging(text)
             self._pages = preview_pages(text) if self._large_document else [PreviewPage(text)]
+            self._page_offsets = [0]
+            for page in self._pages:
+                self._page_offsets.append(self._page_offsets[-1] + len(page.text.encode("utf-16-le")) // 2)
             self._page_index = min(self._page_index, len(self._pages) - 1)
             self._preview_source = text
         self._pages_revision = revision
 
     def _update_page_tools(self):
-        self.page_tools.setVisible(self._large_document and self.tabs.currentIndex() == 1)
+        self.page_tools.setVisible(self._preview_visible())
+        single = self.preview_mode == "single"
+        stale = single and self._rendered_revision != self.source.document().revision()
+        self.mode_button.setText("切换分页" if single else "切换单页")
+        self.refresh_button.setVisible(stale and self._is_large())
+        self.previous_page.setVisible(not single)
+        self.next_page.setVisible(not single)
         self.previous_page.setEnabled(self._page_index > 0)
         self.next_page.setEnabled(self._page_index + 1 < len(self._pages))
-        self.page_number.setText(f"第 {self._page_index + 1} / {len(self._pages)} 页")
-        hint = self._pages[self._page_index].hint
-        self.page_hint.setText("长文分段预览，正文完整保留" + (" · " + hint if hint else ""))
+        self.page_number.setText("整篇单页" if single else f"第 {self._page_index + 1} / {max(1, len(self._pages))} 页")
+        hint = self._pages[self._page_index].hint if self._pages else ""
+        if single:
+            text = "整篇单页预览，正文不截断" + (" · 正文或主题已变化，请刷新单页" if stale else "")
+        else:
+            text = "长文分段预览，正文完整保留" + (" · " + hint if hint else "")
+        self.page_hint.setText(text + (" · 部分公式未识别或超出本页预算，已保留源码" if self.preview.math_errors or self.preview.math_skipped_count else "") +
+                               (" · 左右滚动近似联动（分页跟随源码位置）" if self.split_mode else ""))
 
     def change_page(self, delta):
-        if self.tabs.currentIndex() != 1 or not self.isVisible():
+        if not self._preview_visible() or self.preview_mode != "pages":
             return
         self._prepare_pages()
         index = max(0, min(self._page_index + delta, len(self._pages) - 1))
         if index != self._page_index:
             self._page_index = index
             self.render(reset_scroll=True)
+            if self.split_mode:
+                self._preview_scrolled(0)
 
     def render(self, reset_scroll=False):
         self.render_timer.stop()
-        # Even a manually queued timeout must never parse a hidden preview.
-        if self._loading or self.tabs.currentIndex() != 1 or not self.isVisible():
+        # Even manually queued callbacks do zero parsing for a hidden preview.
+        if self._loading or self._switching_layout or self._rendering or not self._preview_visible():
             return
         revision = self.source.document().revision()
         if revision == self._rendered_revision and not reset_scroll:
             self._update_page_tools()
             return
+        if self.preview_mode == "single" and self._is_large() and not self._single_render_requested:
+            self._update_page_tools()
+            return
         self._prepare_pages()
-        page = self._pages[self._page_index]
-        self._update_page_tools()
+        page = PreviewPage(self._preview_source) if self.preview_mode == "single" else self._pages[self._page_index]
         if page == self._rendered_text and not reset_scroll:
             self._rendered_revision = revision
+            self._update_page_tools()
             return
         vertical = self.preview.verticalScrollBar()
         horizontal = self.preview.horizontalScrollBar()
         position = 0 if reset_scroll else vertical.value()
         horizontal_position = 0 if reset_scroll else horizontal.value()
         at_bottom = not reset_scroll and vertical.maximum() > 0 and position == vertical.maximum()
+        self._rendering = True
+        busy = self.preview_mode == "single" and self._large_document
+        if busy:
+            self.page_hint.setText("正在排版完整正文，请稍候；完成后可切回流畅分页…")
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            self.page_tools.repaint()
         self.preview.setUpdatesEnabled(False)
         document = self.preview.document()
         document.setLayoutEnabled(False)
         try:
             if page.plain:
-                # No importer on a fence continuation or a huge single line.
                 self.preview.setLineWrapMode(QTextBrowser.LineWrapMode.NoWrap)
                 document.setPlainText(page.text)
             else:
+                # Single mode is explicitly requested native Markdown, including
+                # long code fences that the bounded pages show as plain source.
                 self.preview.setLineWrapMode(QTextBrowser.LineWrapMode.WidgetWidth)
-                document.setMarkdown(page.text, QTextDocument.MarkdownFeature.MarkdownDialectGitHub | QTextDocument.MarkdownFeature.MarkdownNoHTML)
-                self.preview.format_markdown()
+                self.preview.set_math_markdown(page.text)
             self._rendered_text = page
             self._rendered_revision = revision
         finally:
-            # Without this guard every per-block format triggers native layout;
-            # dense tables and many blocks otherwise become quadratic.
             document.setLayoutEnabled(True)
             self.preview.setUpdatesEnabled(True)
+            self._single_render_requested = False
+            self._rendering = False
+            if busy:
+                QApplication.restoreOverrideCursor()
         if reset_scroll:
             self.preview.setTextCursor(QTextCursor(document))
-        # Disabled intermediate layout can leave QTextBrowser's range update
-        # queued. Publish the final size now before restoring/following scroll.
         document.documentLayout().documentSizeChanged.emit(document.documentLayout().documentSize())
-        vertical.setValue(vertical.maximum() if at_bottom else position)
-        horizontal.setValue(horizontal_position)
+        was_syncing = self._syncing_scroll
+        self._syncing_scroll = True
+        try:
+            vertical.setValue(vertical.maximum() if at_bottom else position)
+            horizontal.setValue(horizontal_position)
+        finally:
+            self._syncing_scroll = was_syncing
+        self._update_page_tools()
 
     def after_paste(self, is_markdown):
-        if is_markdown and not self._is_large():
+        if is_markdown and not self._is_large() and not self.split_mode:
             self.tabs.setCurrentIndex(1)
             self.render()
 
@@ -763,12 +1052,18 @@ class NoteEditor(QWidget):
 
     def setPlainText(self, text):
         self.render_timer.stop()
+        self.scroll_timer.stop()
+        if self.split_mode:
+            self.set_split_mode(False)
+        self.preview_mode = "pages"
+        self._single_render_requested = False
         self.draft_images = {}
         self._rendered_text = None
         self._rendered_revision = -1
         self._pages_revision = -1
         self._preview_source = None
         self._pages = []
+        self._page_offsets = [0]
         self._page_index = 0
         self._large_document = needs_paging(text)
         # Change tabs before source replacement so Qt never lays out a stale
@@ -783,15 +1078,7 @@ class NoteEditor(QWidget):
         self.preview.setTextCursor(QTextCursor(self.preview.document()))
         self.preview.verticalScrollBar().setValue(0)
         self.preview.horizontalScrollBar().setValue(0)
-        # Short Markdown keeps its familiar automatic preview. Everything else
-        # is parsed only when the reader explicitly opens the preview tab.
-        if not self._large_document and markdown_text(text):
-            self._loading = True
-            try:
-                self.tabs.setCurrentIndex(1)
-            finally:
-                self._loading = False
-            self.render(reset_scroll=True)
+        # Open every note in Markdown source; preview is always an explicit action.
 
     def insertPlainText(self, text):
         self.source.insertPlainText(text)
@@ -858,7 +1145,8 @@ class NoteEditor(QWidget):
             self.draft_images.update(encoded)
             text = "\n".join(f"![图片](shiye-image:{image_id})" for image_id in encoded)
             self.source.insertPlainText("\n" + text + "\n")
-            self.tabs.setCurrentIndex(1)
+            if not self.split_mode:
+                self.tabs.setCurrentIndex(1)
             self.render()
         except (ValueError, TypeError, OSError) as exc:
             QMessageBox.warning(self, "插入图片", str(exc))

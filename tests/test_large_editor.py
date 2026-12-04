@@ -71,6 +71,7 @@ class LargeEditorTests(unittest.TestCase):
         document = self.editor.preview.document()
         with patch.object(document, "setMarkdown", wraps=document.setMarkdown) as markdown:
             self.editor.setPlainText("# A short heading\n\n**Bold**")
+            self.editor.tabs.setCurrentIndex(1)
             self.editor.insertPlainText(" changed")
             self.editor.render()
             QTest.qWait(200)
@@ -79,9 +80,10 @@ class LargeEditorTests(unittest.TestCase):
         QTest.qWait(220)
         self.assertIn("A short heading", self.editor.preview.toPlainText())
 
-    def test_short_markdown_load_and_paste_still_automatically_preview(self):
+    def test_short_markdown_load_stays_source_and_paste_can_preview(self):
         self.editor.setPlainText("# Heading\n\n**Bold**")
-        self.assertEqual(self.editor.tabs.currentIndex(), 1)
+        self.assertEqual(self.editor.tabs.currentIndex(), 0)
+        self.editor.tabs.setCurrentIndex(1)
         self.assertIn("Bold", self.editor.preview.toPlainText())
         self.assertNotIn("**Bold**", self.editor.preview.toPlainText())
         self.editor.setPlainText("")
@@ -276,6 +278,7 @@ class LargeEditorTests(unittest.TestCase):
 
     def test_close_stops_pending_render_timer(self):
         self.editor.setPlainText("# Heading")
+        self.editor.tabs.setCurrentIndex(1)
         self.editor.insertPlainText(" changed")
         self.assertTrue(self.editor.render_timer.isActive())
         self.editor.close()

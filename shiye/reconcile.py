@@ -10,7 +10,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .store import MAX_DATABASE_BYTES, Store, now
+from .store import MAX_DATABASE_BYTES, SCHEMA_VERSION, Store, now
 
 
 _CONFLICT_SUFFIX = "（同步冲突副本）"
@@ -35,6 +35,8 @@ class _Snapshot:
     notes: dict[str, dict]
     histories: dict[str, list[_History]]
     images: dict[str, bytes]
+    folders: dict[str, str]
+    locations: dict[str, tuple[str, int]]
 
 
 def _read_snapshot(data: bytes, directory: Path) -> _Snapshot:
@@ -48,8 +50,8 @@ def _read_snapshot(data: bytes, directory: Path) -> _Snapshot:
     Store.validate_database(path)
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
         version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 1:
-        Store(directory)
+    if version < SCHEMA_VERSION:
+        Store(directory, migrate_history=False)
         Store.validate_database(path)
         data = path.read_bytes()
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
@@ -64,14 +66,47 @@ def _read_snapshot(data: bytes, directory: Path) -> _Snapshot:
             histories[row["note_id"]].append(
                 _History(row["seq"], row["saved_at"], _json(json.loads(row["snapshot"]))))
         images = {row["id"]: row["data"] for row in db.execute("SELECT * FROM images ORDER BY id")}
-    return _Snapshot(data, notes, histories, images)
+        folders = {row["id"]: row["name"] for row in db.execute("SELECT * FROM folders ORDER BY id")}
+        locations = {row["note_id"]: (row["folder_id"], row["archived"])
+                     for row in db.execute("SELECT * FROM note_locations ORDER BY note_id")}
+    return _Snapshot(data, notes, histories, images, folders, locations)
 
 
 def _same_content(left: _Snapshot, right: _Snapshot) -> bool:
     # Ignore physical SQLite layout, global history seq, and JSON whitespace/key
     # order. Preserve history multiplicity, per-note order, saved_at, and all fields.
     return (left.notes == right.notes and left.histories == right.histories
-            and left.images == right.images)
+            and left.images == right.images and left.folders == right.folders
+            and left.locations == right.locations)
+
+
+def _note_state(snapshot: _Snapshot, identity: str):
+    # Location is not part of historical note JSON. Include it in three-way note
+    # comparison even if an older/direct writer forgot to bump updated_at.
+    note = snapshot.notes.get(identity)
+    return (note, snapshot.locations.get(identity)) if note is not None else None
+
+
+def _merge_folders(base: _Snapshot, ours: _Snapshot, theirs: _Snapshot):
+    """Three-way folder metadata; deletion beats an unchanged counterpart.
+
+    Concurrent renames prefer local, while changed notes can later retain a
+    referenced folder for their preserved conflict copy rather than become orphaned.
+    """
+    chosen = {}
+    for identity in base.folders.keys() | ours.folders.keys() | theirs.folders.keys():
+        old, left, right = base.folders.get(identity), ours.folders.get(identity), theirs.folders.get(identity)
+        name = right if left == old else left if right == old or left != right else right
+        if name is not None:
+            chosen[identity] = name
+    folders, remap, names = {}, {}, {}
+    for identity in sorted(chosen, key=lambda value: (value not in ours.folders, value)):
+        name = chosen[identity]
+        canonical = names.setdefault(name.casefold(), identity)
+        remap[identity] = canonical
+        if identity == canonical:
+            folders[identity] = name
+    return folders, remap
 
 
 def _extends(history: list[_History], base: list[_History]) -> bool:
@@ -124,7 +159,11 @@ def _write_snapshot(snapshot: _Snapshot, directory: Path) -> bytes:
             (identity, entry.saved_at, entry.snapshot)
             for identity, history in sorted(snapshot.histories.items()) for entry in history])
         db.executemany("INSERT INTO images(id,data) VALUES(?,?)", sorted(snapshot.images.items()))
-    # Store supplies schema v2, notes_updated and AUTOINCREMENT/sqlite_sequence.
+        db.executemany("INSERT INTO folders(id,name) VALUES(?,?)", sorted(snapshot.folders.items()))
+        db.executemany("INSERT INTO note_locations(note_id,folder_id,archived) VALUES(?,?,?)", [
+            (identity, folder, archived) for identity, (folder, archived) in sorted(snapshot.locations.items())])
+    # A fresh Store supplies current schema and the manual-history marker, so
+    # opening the merged library never implicitly truncates its selected versions.
     Store.validate_database(store.path)
     return store.path.read_bytes()
 
@@ -137,7 +176,8 @@ def reconcile_snapshots(
 
     ``base`` is the last common remote snapshot, ``local`` is a freshly captured
     local snapshot, and ``remote`` is the downloaded remote snapshot. Inputs may
-    be schema v1 (migrated only inside the temporary directory); output is v2.
+    be schema v1/v2 (migrated only inside the temporary directory); output uses
+    the current schema, without normalizing/truncating remote history.
 
     Return ``data: bytes``, ``conflicts: int`` (divergent note IDs, including
     delete/edit conflicts), and ``local_changes: bool`` (output differs logically
@@ -162,8 +202,8 @@ def reconcile_snapshots(
         active_protected = set(protected_ids or ()) & ours.notes.keys()
         protected = {
             identity for identity in active_protected
-            if theirs.notes.get(identity) != baseline.notes.get(identity)
-            and theirs.notes.get(identity) != ours.notes[identity]
+            if _note_state(theirs, identity) != _note_state(baseline, identity)
+            and _note_state(theirs, identity) != _note_state(ours, identity)
         }
         keep_draft_images = bool(active_protected) and any(
             theirs.images.get(identity) != data for identity, data in ours.images.items())
@@ -183,23 +223,41 @@ def reconcile_snapshots(
                     raise ValueError("同一 SHA256 的同步图片字节不一致。")
                 images[identity] = data
 
-        merged = _Snapshot(b"", {}, {}, images)
+        folders, remap = _merge_folders(baseline, ours, theirs)
+        merged = _Snapshot(b"", {}, {}, images, folders, {})
+
+        def keep_location(source, identity, target=None):
+            location = source.locations.get(identity)
+            if location is not None:
+                folder, archived = location
+                if folder and folder not in remap:
+                    # A concurrent edit still references a removed folder. Keep
+                    # that branch's location/name with its conflict copy.
+                    name = source.folders[folder]
+                    canonical = next((key for key, value in merged.folders.items()
+                                      if value.casefold() == name.casefold()), folder)
+                    merged.folders.setdefault(canonical, name)
+                    remap[folder] = canonical
+                merged.locations[target or identity] = (remap[folder] if folder else "", archived)
+
         conflicts = 0
         reserved_ids = set(baseline.notes) | set(ours.notes) | set(theirs.notes)
         for identity in sorted(reserved_ids):
-            original = baseline.notes.get(identity)
+            original = _note_state(baseline, identity)
             left, right = ours.notes.get(identity), theirs.notes.get(identity)
-            if identity not in protected and left == original:
+            left_state, right_state = _note_state(ours, identity), _note_state(theirs, identity)
+            if identity not in protected and left_state == original:
                 chosen, source = right, theirs
-            elif right == original:
+            elif right_state == original:
                 chosen, source = left, ours
-            elif left == right:
+            elif left_state == right_state:
                 chosen, source = right, theirs
             else:
                 conflicts += 1
                 if left is not None:
                     merged.notes[identity] = left
                     merged.histories[identity] = ours.histories[identity]
+                    keep_location(ours, identity)
                 if right is not None:
                     copy_id = str(uuid.uuid4())
                     while copy_id in reserved_ids:
@@ -211,6 +269,7 @@ def reconcile_snapshots(
                             "created_at": timestamp, "updated_at": timestamp, "deleted": 0}
                     merged.notes[copy_id] = copy
                     merged.histories[copy_id] = _remap_history(theirs.histories[identity], copy_id)
+                    keep_location(theirs, identity, copy_id)
                 continue
             if chosen is None:
                 continue
@@ -222,6 +281,7 @@ def reconcile_snapshots(
                 history = _union_history(base_history, ours.histories[identity], theirs.histories[identity])
             merged.notes[identity] = chosen
             merged.histories[identity] = history
+            keep_location(source, identity)
 
         if _same_content(merged, theirs):
             data, local_changes = theirs.data, False

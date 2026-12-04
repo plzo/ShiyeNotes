@@ -96,7 +96,7 @@ class NoteListTests(unittest.TestCase):
         w.set_trash(True)
         item = w.list_widget.item(0)
         menu = w.open_note_menu(w.list_widget.visualItemRect(item).center())
-        self.assertEqual({a.text() for a in menu.actions()}, {'置顶', '取消置顶', '恢复', '彻底删除…'})
+        self.assertEqual({a.text() for a in menu.actions() if not a.isSeparator()}, {'置顶', '取消置顶', '恢复', '彻底删除…'})
         menu.close()
 
     def test_delete_in_editor_only_edits_text_not_selected_notes(self):

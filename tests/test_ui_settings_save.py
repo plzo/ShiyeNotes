@@ -58,7 +58,7 @@ class UISettingsSaveTests(unittest.TestCase):
             time.sleep(.05)
             return original(*a,**kw)
         with patch.object(self.store,'save',side_effect=delayed),patch.object(self.w,'load_current',wraps=self.w.load_current) as load:
-            self.assertTrue(self.w.save_note())
+            self.assertTrue(self.w.submit_note())
             self.assertTrue(self.w.saving_note)
             self.assertFalse(self.w.guard())
             self.assertEqual(self.w.body.toPlainText(),text)
@@ -73,7 +73,7 @@ class UISettingsSaveTests(unittest.TestCase):
         self.w.title.setText('保存失败')
         self.w.body.setPlainText(text)
         with patch.object(self.store,'save',side_effect=OSError('mock disk error')),patch('shiye.ui_main.error') as error:
-            self.w.save_note()
+            self.w.submit_note()
             deadline=time.monotonic()+2
             while self.w.saving_note and time.monotonic()<deadline:QTest.qWait(10)
             error.assert_called_once()

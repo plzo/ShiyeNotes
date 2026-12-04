@@ -156,7 +156,9 @@ class ListTests(unittest.TestCase):
         self.assertEqual(len(self.store.list()), 2)
     def test_history_numbers_and_current_first_from_v1(self):
         first, second = self.seed(2)
+        self.store.save_version(second['id'])
         self.store.save('第二条更新', '内容', note_id=second['id'])
+        self.store.save_version(first['id'])
         self.store.save('第一条更新', '内容', note_id=first['id'])
         records = self.w.history_records(first['id'])
         self.assertEqual([r['version'] for r in records], [2, 1])
@@ -176,7 +178,7 @@ class ListTests(unittest.TestCase):
         jobs = PendingJobs()
         self.w.jobs = jobs
         self.w.body.setPlainText('这里是正文，用于生成一个概括性标题。')
-        self.assertTrue(self.w.save_note())
+        self.assertTrue(self.w.submit_note())
         note = self.store.list()[0]
         self.w.body.insertPlainText('新的未保存草稿')
         with patch('shiye.ui_main.preview') as preview:
@@ -192,12 +194,12 @@ class ListTests(unittest.TestCase):
         self.w.jobs = jobs
         self.w.title.setText('自己的标题')
         self.w.body.setPlainText('正文')
-        self.w.save_note()
+        self.w.submit_note()
         note = self.store.list()[0]
         jobs.complete({'title': '不允许', 'category': '工作', 'tags': []})
         self.assertEqual(self.store.get(note['id'])['title'], '自己的标题')
         self.w.body.setPlainText('前面几个字符' * 10)
-        self.w.save_note()
+        self.w.submit_note()
         newest = self.store.list()[0]
         jobs.fail('模拟失败')
         self.assertEqual(len(newest['title']), 24)

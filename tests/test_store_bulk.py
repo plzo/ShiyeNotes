@@ -67,8 +67,11 @@ class StoreBulkTests(unittest.TestCase):
         self.assertEqual(self.store.version(first["id"]), 1)
         self.assertEqual(self.store.version(second["id"]), 1)
         self.assertEqual(self.store.history(first["id"]), [])
+        self.store.save_version(first["id"])
         self.save("第一条第二版", note_id=first["id"])
+        self.store.save_version(second["id"])
         self.save("第二条第二版", note_id=second["id"])
+        self.store.save_version(first["id"])
         self.save("第一条第三版", note_id=first["id"])
         before = self.store.digest()
         schema = self.schema()
@@ -94,8 +97,10 @@ class StoreBulkTests(unittest.TestCase):
         first = self.save("保留")
         second = self.save("删除")
         for index in range(105):
+            self.store.save_version(first["id"])
             self.save(f"保留-{index}", note_id=first["id"])
             if index % 20 == 0:
+                self.store.save_version(second["id"])
                 self.save(f"删除-{index}", note_id=second["id"])
         history = self.store.history(first["id"])
         self.assertEqual(len(history), 100)
@@ -124,8 +129,8 @@ class StoreBulkTests(unittest.TestCase):
         self.assertNotIn("pinned", json.loads(old["snapshot"]))
         self.assertEqual(migrated.digest(), baseline)
         self.assertEqual(migrated.bulk(["legacy", "trash"], "pin"), {"count": 2})
-        self.assertEqual(migrated.version("legacy"), 3)
-        self.assertEqual(migrated.version("trash"), 2)
+        self.assertEqual(migrated.version("legacy"), 2)
+        self.assertEqual(migrated.version("trash"), 1)
         self.assertEqual(migrated.get("trash")["deleted"], 1)
         Store.validate_database(path)
 
@@ -148,6 +153,8 @@ class StoreBulkTests(unittest.TestCase):
         second = self.save("第二条")
         second = self.store.set_pinned(second["id"], True, second["updated_at"])
         ids = [first["id"], second["id"], first["id"]]
+        snapshots = {note["id"]: self.store.save_version(note["id"], note["updated_at"])
+                     for note in (first, second)}
         result = self.store.bulk(ids, "trash", self.expected(first, second))
         self.assertEqual(result, {"count": 2})
         self.assertEqual(self.store.list(), [])
@@ -159,7 +166,9 @@ class StoreBulkTests(unittest.TestCase):
                              {key: value for key, value in old.items() if key not in {"deleted", "updated_at"}})
             history = self.store.history(old["id"])[0]
             self.assertEqual(json.loads(history["snapshot"]), old)
-            self.assertEqual(history["saved_at"], current["updated_at"])
+            self.assertEqual(history, snapshots[old["id"]])
+        for note in trashed:
+            self.store.save_version(note["id"], note["updated_at"])
         self.assertEqual(self.store.bulk(ids, "restore", self.expected(first, second)), {"count": 2})
         self.assertEqual(self.store.list(trash=True), [])
         self.assertEqual({note["id"] for note in self.store.list()}, {first["id"], second["id"]})
@@ -179,6 +188,7 @@ class StoreBulkTests(unittest.TestCase):
         active_before = self.store.get(active["id"])
         active_history = self.store.history(active["id"])
         trash_before = self.store.get(trash["id"])
+        self.store.save_version(trash["id"], trash_before["updated_at"])
         self.assertEqual(self.store.bulk(ids, "pin", self.expected(active, trash)), {"count": 1})
         self.assertEqual(self.store.get(active["id"]), active_before)
         self.assertEqual(self.store.history(active["id"]), active_history)
@@ -188,6 +198,8 @@ class StoreBulkTests(unittest.TestCase):
         before = self.store.digest()
         self.assertEqual(self.store.bulk(ids, "pin", self.expected(active, trash)), {"count": 0})
         self.assertEqual(self.store.digest(), before)
+        for note in (active, trash):
+            self.store.save_version(note["id"])
         self.assertEqual(self.store.bulk(ids, "unpin", self.expected(active, trash)), {"count": 2})
         for note, deleted in ((active, 0), (trash, 1)):
             current = self.store.get(note["id"])
@@ -371,9 +383,11 @@ class StoreBulkTests(unittest.TestCase):
         images = dict(png_image(value) for value in range(10, 15))
         current_only, history_only, shared_current, shared_history, other_history = images
         selected = self.save("待删", image_body(history_only, shared_history), images=images)
+        self.store.save_version(selected["id"])
         selected = self.save("待删新版本", image_body(current_only, shared_current, shared_history), note_id=selected["id"])
         kept_current = self.save("保留当前引用", image_body(shared_current))
         kept_history = self.save("保留历史引用", image_body(shared_history, other_history))
+        self.store.save_version(kept_history["id"])
         self.save("当前无图", "正文", note_id=kept_history["id"])
         extra = self.save("同批第二条")
         self.store.bulk([selected["id"], extra["id"], kept_history["id"]], "trash")
@@ -441,6 +455,7 @@ class StoreBulkTests(unittest.TestCase):
     def test_purge_all_leaves_valid_empty_digest_without_schema_changes(self):
         image_id, data = png_image(30)
         first = self.save("图片", image_body(image_id), images={image_id: data})
+        self.store.save_version(first["id"])
         self.save("仅历史含图", "当前无图", note_id=first["id"])
         second = self.save("第二条")
         self.store.bulk([first["id"], second["id"]], "trash")

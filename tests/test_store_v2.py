@@ -87,7 +87,7 @@ class StoreV2Tests(unittest.TestCase):
         self.assertEqual([n["id"] for n in migrated.list(trash=True)], ["trash"])
         self.assertNotIn("pinned", json.loads(migrated.history("legacy")[0]["snapshot"]))
         with migrated.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(db.execute("SELECT count(*) FROM images").fetchone()[0], 0)
         backups = list((path.parent / "backups").glob("*.db"))
         self.assertEqual(len(backups), 1)
@@ -127,6 +127,7 @@ class StoreV2Tests(unittest.TestCase):
     def test_pinning_persists_orders_records_history_and_checks_expected(self):
         first = self.store.save("先写", "正文")
         second = self.store.save("后写", "正文")
+        self.store.save_version(first["id"], first["updated_at"])
         with patch("shiye.store.now", return_value="2000-01-01T00:00:00+00:00"):
             pinned = self.store.set_pinned(first["id"], True, first["updated_at"])
         self.assertEqual(pinned["pinned"], 1)
@@ -141,6 +142,7 @@ class StoreV2Tests(unittest.TestCase):
             with self.assertRaises(StaleNoteError):
                 self.store.set_pinned(note_id, False, expected)
             self.assertEqual(self.store.digest(), before)
+        self.store.save_version(first["id"], pinned["updated_at"])
         unpinned = self.store.set_pinned(first["id"], False, pinned["updated_at"])
         self.assertEqual(unpinned["pinned"], 0)
         self.assertEqual(json.loads(self.store.history(first["id"])[0]["snapshot"]), pinned)
@@ -186,6 +188,7 @@ class StoreV2Tests(unittest.TestCase):
         self.assertEqual(self.store.history(original["id"]), [])
         with self.assertRaises(ValueError):
             self.store.save("缺图", BODY)
+        self.store.save_version(original["id"])
         saved = self.store.save("含图", BODY, note_id=original["id"], expected=original["updated_at"], images={IMAGE_ID: PNG})
         self.assertEqual(self.store.get_image(IMAGE_ID), PNG)
         self.store.save("复用", BODY)
@@ -197,6 +200,7 @@ class StoreV2Tests(unittest.TestCase):
     def test_image_snapshot_roundtrip_between_two_peers_preserves_history_restore(self):
         original = self.store.save("图片笔记", BODY, images={IMAGE_ID: PNG})
         pinned = self.store.set_pinned(original["id"], True, original["updated_at"])
+        self.store.save_version(original["id"], pinned["updated_at"])
         self.store.apply([{"action": "update", "id": original["id"], "expected": pinned["updated_at"],
                            "body": "当前正文不再含图"}])
         first_snapshot = self.store.snapshot()
@@ -242,6 +246,7 @@ class StoreV2Tests(unittest.TestCase):
 
     def test_v2_validation_rejects_image_tampering_missing_history_images_and_attachments(self):
         note = self.store.save("有图", BODY, images={IMAGE_ID: PNG})
+        self.store.save_version(note["id"])
         self.store.save("历史含图", "当前没有图片", note_id=note["id"])
         snapshot = self.store.snapshot()
         bomb = PNG[:16] + struct.pack(">II", 5000, 5000) + PNG[24:]
@@ -302,7 +307,7 @@ class StoreV2Tests(unittest.TestCase):
         self.assertIsNone(self.store.get(local["id"]))
         Store.validate_database(self.store.path)
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
         recovery = Store(self.root / "recover")
         recovery.replace(backup.read_bytes())
         self.assertEqual(recovery.digest(), before)
@@ -342,7 +347,9 @@ class StoreV2Tests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 self.store.replace(legacy.read_bytes())
         self.assertEqual(self.store.snapshot(), before)
-        self.assertFalse((self.store.root / "backups").exists())
+        protection = list((self.store.root / "backups").glob("*before-history-policy-incoming.db"))
+        self.assertEqual(len(protection), 1)
+        Store.validate_database(protection[0])
         self.assertFalse(list(self.store.root.glob("tmp*.db")))
 
 

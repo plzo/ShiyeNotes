@@ -116,6 +116,7 @@ class SnapshotCapacityTests(CapacityCase):
         before = self.store.path.stat().st_size
         with patch("shiye.store.MAX_DATABASE_BYTES", before - 1):
             changed = self.store.save("新笔记", "本地仍可保存")
+            self.store.save_version(original["id"])
             self.store.apply([{"action": "update", "id": original["id"],
                                "expected": original["updated_at"], "body": "AI仍可保存"}])
             self.assertEqual(self.store.get(original["id"])["body"], "AI仍可保存")
@@ -306,6 +307,7 @@ class NoteCapacityTests(CapacityCase):
         identity, data = image()
         body = body_for([identity])
         note = self.store.save("有图", body, images={identity: data})
+        self.store.save_version(note["id"])
         self.store.save("现文", "无图", note_id=note["id"])
         path = self.snapshot_file()
         limit = text_size("有图", body) + len(data) - 1
@@ -340,6 +342,7 @@ class NoteCapacityTests(CapacityCase):
         limit = text_size("标题", body) + len(data)
         with patch("shiye.store.MAX_NOTE_BYTES", limit):
             for index in range(12):
+                self.store.save_version(note["id"])
                 note = self.store.save("标题", body, category="类别" if index % 2 else "分类", note_id=note["id"])
             self.assertEqual(len(self.store.history(note["id"])), 12)
             Store.validate_database(self.snapshot_file())
@@ -359,8 +362,10 @@ class StorageUsageTests(CapacityCase):
         identity, data = image()
         body = body_for([identity])
         first = self.store.save("中文", body, "分类", ["标签"], images={identity: data})
+        self.store.save_version(first["id"])
         self.store.save("更新", "正文 é", note_id=first["id"])
         second = self.store.save("回收", "保留", images={identity: data})
+        self.store.save_version(second["id"])
         self.store.delete(second["id"])
         with self.store.connect() as db:
             notes = db.execute("SELECT title,body,category,tags FROM notes").fetchall()

@@ -14,13 +14,14 @@ QUICK_MODULES = (
     "test_config_sync", "test_core", "test_fs_helpers", "test_network_proxy",
     "test_preferences_sync", "test_reconcile", "test_settings_transfer",
     "test_storage_capacity", "test_store_bulk", "test_store_efficiency",
-    "test_store_v2", "test_sync_lifecycle",
+    "test_store_v2", "test_sync_lifecycle", "test_manual_versions", "test_backup_policy", "test_folders", "test_maintenance",
 )
 UI_MODULES = (
     "test_dark_layout", "test_editor_dark", "test_large_editor",
     "test_markdown_layout", "test_theme_switch", "test_toolbar_theme",
     "test_ui", "test_ui_settings_save", "test_ui_sync_lifecycle",
-    "test_ui_v11", "test_ui_v12", "test_note_list",
+    "test_ui_v11", "test_ui_v12", "test_note_list", "test_assistant_chat", "test_ui_maintenance",
+    "test_editor_modes", "test_submit_focus", "test_folder_manager", "test_change_review", "test_math_render", "test_math_preview_pdf",
 )
 PERFORMANCE_MODULE = "test_chunked_performance"
 # These four cancellation/concurrency regressions must also run in quick.
@@ -44,11 +45,12 @@ CONFIG_MODULES = (
 STORE_MODULES = (
     "test_core", "test_store_v2", "test_store_bulk", "test_store_efficiency",
     "test_reconcile", "test_storage_capacity", "test_chunked_sync",
-    "test_background_sync", "test_sync_lifecycle", "test_settings_transfer",
+    "test_background_sync", "test_sync_lifecycle", "test_settings_transfer", "test_manual_versions",
+    "test_backup_policy", "test_folders", "test_maintenance", "test_submit_focus", "test_assistant_chat", "test_folder_manager", "test_change_review",
 )
 EDITOR_MODULES = (
     "test_editor_dark", "test_large_editor", "test_markdown_layout",
-    "test_theme_switch", "test_ui_v11", "test_ui_v12", "test_toolbar_theme",
+    "test_theme_switch", "test_ui_v11", "test_ui_v12", "test_toolbar_theme", "test_editor_modes", "test_submit_focus", "test_math_preview_pdf", "test_math_render",
 )
 
 
@@ -171,11 +173,26 @@ def select(root: Path, mode: str, paths: list[str]) -> tuple[list[str], list[str
                 targets = backend | (set(ACCOUNT_UI_MODULES + ("test_ui_settings_save", "test_toolbar_theme", "test_ui")) & found.keys())
                 rule = "config -> backend/account + settings UI"
             elif path == "shiye/ai.py":
-                targets = {"test_core", "test_store_bulk", "test_ui_v11", "test_ui_v12", "test_ui"}
+                targets = {"test_core", "test_store_bulk", "test_ui_v11", "test_ui_v12", "test_ui", "test_submit_focus", "test_assistant_chat"}
                 rule = "AI -> validation/apply + deferred UI write regressions"
             elif path == "shiye/editor.py":
                 targets = set(EDITOR_MODULES)
                 rule = "editor -> editor/theme/markdown/large-text + integration"
+            elif path in {"shiye/math_render.py", "shiye/math_markdown.py", "shiye/pdf_export.py"}:
+                targets = {"test_math_render", "test_math_preview_pdf", "test_editor_modes", "test_large_editor", "test_theme_switch"}
+                rule = "math/PDF -> formula bounds, complete export and editor security/performance"
+            elif path == "shiye/backup_policy.py":
+                targets = {"test_backup_policy", "test_manual_versions", "test_store_bulk", "test_maintenance"}
+                rule = "backup retention -> streaming/dedup/migration/purge/restore"
+            elif path == "shiye/maintenance.py":
+                targets = {"test_maintenance", "test_ui_maintenance", "test_ui_sync_lifecycle"}
+                rule = "maintenance -> cache/cloud rollback + UI scheduling"
+            elif path == "shiye/ui_diff.py":
+                targets = {"test_assistant_chat", "test_change_review"}
+                rule = "review UI -> full editable drafts, hunk undo and expected confirmation"
+            elif path in {"shiye/ui_folders.py", "shiye/ui_note_tree.py"}:
+                targets = {"test_folder_manager", "test_change_review", "test_assistant_chat", "test_folders", "test_reconcile"}
+                rule = "folder browser/scope tree -> lifecycle, grouping and sync regression"
             elif path == "shiye/note_list.py":
                 targets = {"test_note_list", "test_ui_v12", "test_toolbar_theme"}
                 rule = "note list -> compact/sort/scroll + selection and layout regressions"

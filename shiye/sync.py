@@ -436,7 +436,7 @@ class Sync:
             path.write_bytes(data)
             Store.validate_database(path)
             self._check_cancel()
-            isolated = Store(Path(directory))
+            isolated = Store(Path(directory), migrate_history=False)
             digest = isolated.digest()
         self._check_cancel()
         return digest
@@ -762,7 +762,8 @@ class Sync:
                 snapshot = self.store.snapshot()
                 local_digest = self.store.digest()
             initial_digest = local_digest
-            local_empty = not self.store.list(summary=True) and not self.store.list(trash=True, summary=True)
+            local_empty = (not self.store.list(summary=True, all_locations=True)
+                           and not self.store.list(trash=True, summary=True) and not self.store.folders())
         gh = self._github()
         gh.verify_repo(repo)
         metadata = gh.metadata(repo)
@@ -851,13 +852,13 @@ class Sync:
                 if base is not None:
                     return self._apply_remote_background(repo, remote_sha, base, data)
                 return {"status": "retry", "message": "本地已在后台检查期间变化，尚无可用共同快照，未覆盖本地；请稍后同步。"}
+            digest = self._download_digest(data)
             with self.store.lock:
                 if self.store.digest() != local_digest:
                     return {"status": "retry", "message": "下载期间本地有编辑，未覆盖数据，请重新同步。"}
                 self._check_cancel()
                 # Store.replace is an indivisible validated/backup/atomic-replace operation.
                 self.store.replace(data)
-                digest = self.store.digest()
             message = "已下载最新笔记；替换前的本地数据已自动备份。"
         else:
             # Before overwriting a divergent remote, preserve its exact bytes locally.

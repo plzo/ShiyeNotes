@@ -490,6 +490,7 @@ class LocalProfileTests(AccountCase):
         from shiye.config import Settings
         from shiye.store import Store
         record, store, settings, note = self.prepare_binding()
+        store.save_version(note['id'], note['updated_at'])
         store.save('修改标题', '修改后的正文', '分类', [], note_id=note['id'], expected=note['updated_at'])
         root = store.root
         (root / 'sync-state.json').write_text('old bogus baseline', 'utf-8')

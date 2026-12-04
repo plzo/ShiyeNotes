@@ -37,6 +37,7 @@ def main():
         from shiye.accounts import AccountManager
         from shiye.ui_login import select_session
         manager = AccountManager(root)
+        skip_history_migration = False
         while True:
             app.setQuitOnLastWindowClosed(False)
             # Only account metadata and the PIN dialog exist before verification.
@@ -49,7 +50,8 @@ def main():
             settings = Settings(profile)
             app.setPalette(palette_for(settings.get("theme", "light")))
             app.setStyleSheet(style_for(settings.get("theme", "light")))
-            store = Store(profile)
+            store = Store(profile, migrate_history=not skip_history_migration)
+            skip_history_migration = False
             window = MainWindow(store, settings)
             window.account_manager = manager
             window.account_record = record
@@ -64,6 +66,7 @@ def main():
             app.setQuitOnLastWindowClosed(True)
             code = app.exec()
             switch_requested = window.switch_account_requested
+            skip_history_migration = bool(getattr(window, 'skip_history_migration_on_restart', False))
             # Destroy widgets while QApplication and its event dispatcher still
             # exist; native accessibility clients may retain window providers.
             # Leaving dialogs/editors to Python shutdown races Qt finalization.

@@ -6,6 +6,18 @@ from .network import Transport, normalize_base
 from .store import validate_note
 
 
+ENRICH_BODY_CHARS = 6_000
+
+
+def enrichment_input(note: dict) -> dict:
+    """Naming/classification uses an explicit prefix, never replaces saved text."""
+    body = note['body']
+    return {"note": {key: note[key] for key in ("title", "category", "tags") if key in note}
+            | {"body": body[:ENRICH_BODY_CHARS]},
+            "body_is_excerpt": len(body) > ENRICH_BODY_CHARS,
+            "scope": "仅根据正文开头生成标题、分类和标签；不要推断未提供的后文。"}
+
+
 class AI:
     """OpenAI-compatible, bounded calls. Never executes generated tools, SQL or code."""
 
@@ -56,7 +68,7 @@ class AI:
         return "连接成功，模型可正常响应。"
 
     def classify(self, note: dict):
-        result = self.complete('为这条笔记推荐一个简短分类和最多8个标签，返回 {"category":"分类","tags":["标签"]}。', {"note": note})
+        result = self.complete('为这条笔记推荐一个简短分类和最多8个标签，返回 {"category":"分类","tags":["标签"]}。', enrichment_input(note))
         category, tags = result.get("category"), result.get("tags")
         validate_note(note["title"], note["body"], category, tags)
         return {"category": category, "tags": tags}
@@ -72,7 +84,7 @@ class AI:
             instructions.append("推荐一个简短分类和最多8个标签。")
         if not fields:
             return {}
-        result = self.complete("\n".join(instructions) + "\n返回结构：" + json.dumps(fields, ensure_ascii=False), {"note": note})
+        result = self.complete("\n".join(instructions) + "\n返回结构：" + json.dumps(fields, ensure_ascii=False), enrichment_input(note))
         changes = {}
         if generate_title:
             title = result.get("title")

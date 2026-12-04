@@ -13,7 +13,7 @@
 #endif
 
 #define AppName "拾页 · AI Notes"
-#define AppVersion "1.10.0"
+#define AppVersion "1.12.0"
 #define AppExe "ShiyeNotes.exe"
 
 [Setup]
@@ -24,6 +24,10 @@ AppVerName={#AppName} {#AppVersion}
 AppPublisher=拾页
 DefaultDirName=D:\software\ShiyeNotes
 DefaultGroupName={#AppName}
+UsePreviousAppDir=yes
+UsePreviousGroup=yes
+UsePreviousTasks=yes
+AppComments=覆盖升级保留原安装位置与用户笔记；卸载不删除数据。
 DisableDirPage=no
 DisableProgramGroupPage=yes
 AllowNoIcons=no
@@ -43,7 +47,7 @@ WizardResizable=yes
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=no
-VersionInfoVersion=1.10.0.0
+VersionInfoVersion=1.12.0.0
 VersionInfoProductName={#AppName}
 VersionInfoDescription={#AppName} 安装程序
 

@@ -66,12 +66,15 @@ class StoreTests(IsolatedCase):
         first = self.save("  标题  ", "保留\n正文", category="  工作  ", tags=[" 会议 ", "", "会议", "计划"])
         self.assertEqual((first["title"], first["category"], first["tags"]), ("标题", "工作", ["会议", "计划"]))
         self.assertEqual(self.store.get(first["id"]), first)
+        self.store.save_version(first["id"], first["updated_at"])
         second = self.save("新标题", "新正文", note_id=first["id"], expected=first["updated_at"])
         self.assertEqual(second["created_at"], first["created_at"])
         self.assertNotEqual(second["updated_at"], first["updated_at"])
+        self.store.save_version(first["id"])
         self.store.delete(first["id"])
         self.assertEqual(self.store.list(), [])
         self.assertEqual([n["id"] for n in self.store.list(trash=True)], [first["id"]])
+        self.store.save_version(first["id"])
         self.store.delete(first["id"], restore=True)
         self.assertEqual(self.store.list(trash=True), [])
         self.assertEqual(self.store.list()[0]["deleted"], 0)
@@ -137,10 +140,11 @@ class StoreTests(IsolatedCase):
                     self.store.save("过期覆盖", "正文", note_id=note_id, expected=expected)
                 self.assertEqual(self.store.digest(), before)
         self.assertEqual(self.store.get(original["id"]), latest)
-        self.assertEqual(len(self.store.history(original["id"])), 1)
+        self.assertEqual(len(self.store.history(original["id"])), 0)
 
     def test_apply_success_is_backed_up_and_only_updates_requested_fields(self):
         note = self.save(category="工作", tags=["原标签"])
+        self.store.save_version(note["id"], note["updated_at"])
         before = database_rows(self.store.path)
         self.store.apply([
             {"action": "update", "id": note["id"], "expected": note["updated_at"], "category": "整理"},
@@ -272,6 +276,7 @@ class StoreTests(IsolatedCase):
 
     def test_snapshot_rejects_corrupt_history_json(self):
         note = self.save()
+        self.store.save_version(note["id"])
         self.save("更新后", note_id=note["id"])
         original = self.store.snapshot()
         snapshot = json.loads(self.store.history(note["id"])[0]["snapshot"])

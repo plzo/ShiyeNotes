@@ -125,7 +125,8 @@ class UISyncLifecycleTests(unittest.TestCase):
         self.w.save_note()
         self.w.current = self.w.store.get(first['id'])
         self.w.load_current()
-        self.w.toggle_pin()
+        with patch('shiye.ui_main.confirm', return_value=True):
+            self.w.toggle_pin()
         self.assertEqual(self.w.store.get(first['id'])['pinned'], 1)
         self.w.query.setText('同步时改动')
         self.w.keyword_refresh()

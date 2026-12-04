@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QSpinBox, QTabWidget, QVBoxLayout, QWidget)
+                               QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from .ai import AI
 from .sync import GitHub
@@ -216,8 +216,34 @@ class SettingsDialog(QDialog):
                 open_old = QPushButton("打开保留的旧版笔记目录")
                 open_old.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(previous))))
                 data_layout.addWidget(open_old)
+        cache_group = QGroupBox("清理可重建缓存（不删除笔记）")
+        cache_layout = QVBoxLayout(cache_group)
+        cache_hint = QLabel("仅清理已识别的下载分块、远端检查缓存及过期同步临时文件；保留笔记、图片、历史、Token、设置、备份与共同同步基线。未知文件不会删除。")
+        cache_hint.setWordWrap(True)
+        cache_layout.addWidget(cache_hint)
+        self.clear_cache_button = QPushButton("清理本地可重建缓存")
+        self.clear_cache_button.clicked.connect(self.clear_local_cache)
+        cache_layout.addWidget(self.clear_cache_button)
+        data_layout.addWidget(cache_group)
+        restore_group = QGroupBox("从云端重建当前账号（会替换本机笔记）")
+        restore_layout = QVBoxLayout(restore_group)
+        restore_hint = QLabel("保留登录、账号 PIN、设置与 AI Key；清除当前账号笔记与旧同步状态，再从原私有仓库恢复笔记、图片和历史。未同步的内容不会进入恢复后的笔记库，操作前强制完整备份。其他账号、现有备份和手动导出不受影响。不是安全擦除，也不是恢复全部出厂设置。")
+        restore_hint.setWordWrap(True)
+        restore_layout.addWidget(restore_hint)
+        self.cloud_restore_button = QPushButton("保留登录，清除当前账号笔记与同步状态并从云端恢复…")
+        self.cloud_restore_button.clicked.connect(self.reset_account_from_cloud)
+        restore_layout.addWidget(self.cloud_restore_button)
+        self.maintenance_status = QLabel("仅本地账号没有远端副本，不能执行云端恢复；请使用导出备份。" if self.local_account else "云端没有快照、仓库非私有、网络或备份失败时，不会重置本机数据。恢复后会重新进入当前账号。")
+        self.maintenance_status.setWordWrap(True)
+        restore_layout.addWidget(self.maintenance_status)
+        self.cloud_restore_button.setEnabled(not self.local_account and bool(self.settings.get("repo")) and bool(self.settings.secret("github_token")))
+        data_layout.addWidget(restore_group)
         data_layout.addStretch()
-        tabs.addTab(data_page, "数据与隐私")
+        data_scroll = QScrollArea()
+        data_scroll.setWidgetResizable(True)
+        data_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        data_scroll.setWidget(data_page)
+        tabs.addTab(data_scroll, "数据与隐私")
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存设置")
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("关闭")
@@ -477,6 +503,74 @@ class SettingsDialog(QDialog):
                 completed, lambda message: completed(failure=message))
         except Exception as exc:
             error(self, exc)
+
+    def _maintenance_available(self):
+        if (self.pending or self.main.sync_busy or self.main.jobs.busy
+                or getattr(self.main, "saving_note", False)):
+            error(self, "请等待当前保存、AI 和同步操作全部完成后，再执行数据维护。")
+            return False
+        return True
+
+    def clear_local_cache(self):
+        if not self._maintenance_available():
+            return
+        if not confirm(self, "清理可重建缓存", "只清理可重新下载的缓存和已识别的过期临时文件。不会删除笔记、授权、设置、备份或共同同步基线。继续？"):
+            return
+        if not self._maintenance_available():
+            return
+        callback = getattr(self.main, "clear_local_cache", None)
+        if not callable(callback):
+            return error(self, "当前窗口不支持缓存维护，请重新打开软件后再试。")
+        self.reject()  # Unsaved settings are not part of maintenance.
+        callback()
+
+    def confirm_cloud_restore(self):
+        """First consent: an unchecked acknowledgement gates a non-default action."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("从云端恢复 · 核对数据范围")
+        dialog.resize(600, 340)
+        layout = QVBoxLayout(dialog)
+        text = QLabel("仅操作当前账号：" + str(self.settings.get("repo")) + "\n\n"
+                      "将以云端快照替换当前账号的全部笔记、图片和历史，并重建同步状态。"
+                      "未同步到云端的本机内容不会自动合并，只能从操作前备份找回。\n"
+                      "保留登录、PIN、设置、AI Key、其他账号、所有现有备份和手动导出。"
+                      "备份失败或云端下载/验证失败不会重置。不是安全擦除。")
+        text.setWordWrap(True)
+        layout.addWidget(text)
+        acknowledge = QCheckBox("我已确认云端是需要恢复的最新副本，\n并了解未同步内容只保留在备份中")
+        acknowledge.setObjectName("cloudRestoreAcknowledgement")
+        layout.addWidget(acknowledge)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        proceed = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        proceed.setText("继续核对")
+        proceed.setEnabled(False)
+        proceed.setAutoDefault(False)
+        proceed.setDefault(False)
+        cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        cancel.setText("取消")
+        cancel.setDefault(True)
+        acknowledge.toggled.connect(proceed.setEnabled)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        return dialog.exec() == QDialog.DialogCode.Accepted and acknowledge.isChecked()
+
+    def reset_account_from_cloud(self):
+        if self.local_account or not self.settings.get("repo") or not self.settings.secret("github_token"):
+            return error(self, "当前账号没有可用云端仓库，不能清除本机笔记后恢复。仅本地账号请先导出备份。")
+        if not self._maintenance_available():
+            return
+        callback = getattr(self.main, "reset_account_from_cloud", None)
+        if not callable(callback):
+            return error(self, "当前窗口不支持云端恢复，请重新打开软件后再试。")
+        if not self.confirm_cloud_restore():
+            return
+        if not confirm(self, "最后确认：替换当前账号的本机笔记", "下一步会先处理未保存草稿，校验并下载云端副本，再完整备份本机笔记；只有全部成功才替换。\n未同步内容不会合并到恢复后的笔记库。设置页面尚未保存的修改不会应用。\n确定保留登录并从云端恢复？"):
+            return
+        if not self._maintenance_available():
+            return
+        self.reject()
+        callback()
 
     def switch_account(self):
         if self.pending:

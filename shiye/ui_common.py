@@ -119,6 +119,22 @@ def preview(parent, title, text, apply_label="确认应用"):
     return dialog.exec() == QDialog.DialogCode.Accepted
 
 
+def preview_changes(parent, changes, store):
+    """Review detached edits; mutate the caller's plan only after valid acceptance."""
+    from copy import deepcopy
+    from .ui_diff import ChangesDialog
+    dialog = ChangesDialog(parent, changes, store)
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return False
+    try:
+        reviewed = dialog.reviewed_changes()
+    except Exception as exc:
+        error(parent, exc)
+        return False
+    changes[:] = deepcopy(reviewed)
+    return True
+
+
 def describe_changes(changes, store):
     blocks = []
     for index, change in enumerate(changes, 1):

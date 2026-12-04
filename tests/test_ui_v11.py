@@ -69,7 +69,7 @@ class V11UITests(unittest.TestCase):
     def save(self, title='新记录', body='原内容'):
         self.window.title.setText(title)
         self.window.body.setPlainText(body)
-        self.assertTrue(self.window.save_note())
+        self.assertTrue(self.window.submit_note())
         return self.store.list()[0]
 
     def test_background_classification_does_not_clear_next_draft(self):
@@ -84,7 +84,7 @@ class V11UITests(unittest.TestCase):
         self.assertEqual(self.window.body.toPlainText(), '下一条尚未保存的草稿')
         self.assertTrue(self.window.dirty)
         self.assertEqual(len(self.store.list()), 1)
-        self.assertTrue(self.store.history(note['id']))
+        self.assertFalse(self.store.history(note['id']))
 
     def test_auto_classification_confirmation_setting_and_cancel(self):
         jobs = self.setup_ai(confirm=True)
@@ -120,11 +120,12 @@ class V11UITests(unittest.TestCase):
         self.store.save('较新', '正文')
         self.window.current = first
         self.window.load_current()
-        QTest.mouseClick(self.window.pin_button, Qt.MouseButton.LeftButton)
+        with patch('shiye.ui_main.confirm', return_value=True):
+            self.window.bulk_notes('pin', [first['id']])
         self.assertEqual(self.store.list()[0]['id'], first['id'])
         self.assertEqual(self.store.get(first['id'])['pinned'], 1)
         self.window.body.insertPlainText('补充')
-        self.window.save_note()
+        self.window.submit_note()
         self.assertIsNone(self.window.current)
         self.assertEqual(self.store.get(first['id'])['pinned'], 1)
 
@@ -148,7 +149,7 @@ class V11UITests(unittest.TestCase):
         image_id = hashlib.sha256(raw).hexdigest()
         self.assertIsNone(self.store.get_image(image_id))
         self.window.title.setText('含图片的笔记')
-        self.window.save_note()
+        self.window.submit_note()
         note = self.store.list()[0]
         self.assertIn('shiye-image:' + image_id, note['body'])
         self.assertEqual(self.store.get_image(image_id), raw)
@@ -184,7 +185,7 @@ class V11UITests(unittest.TestCase):
         self.assertEqual(dialog.pending, 0)
         dialog.close()
 
-    def test_close_save_starts_classification_without_exiting_under_worker(self):
+    def test_close_save_does_not_start_ai_and_keeps_saved_note(self):
         jobs = self.setup_ai()
         self.window.title.setText('关闭前保存')
         self.window.body.insertPlainText('要保留的内容')
@@ -193,9 +194,9 @@ class V11UITests(unittest.TestCase):
         event = QCloseEvent()
         with patch('shiye.ui_main.QMessageBox.question', return_value=QMessageBox.StandardButton.Save):
             self.window.closeEvent(event)
-        self.assertFalse(event.isAccepted())
+        self.assertTrue(event.isAccepted())
         self.assertEqual(len(self.store.list()), 1)
-        jobs.fail('模拟结束')
+        self.assertFalse(jobs.tasks)
 
     def test_preview_blocks_external_and_local_resource_reads(self):
         view = self.window.body.preview

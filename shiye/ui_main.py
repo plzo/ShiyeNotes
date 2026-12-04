@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QIcon, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QListWidgetItem, QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QVBoxLayout, QWidget)
 
@@ -56,7 +56,10 @@ class MainWindow(QMainWindow):
         self.dirty = False
         self.loading = False
         self.trash = False
+        self.location_folder = None
+        self.location_archived = False
         self.sync_busy = False
+        self.maintenance_busy = False
         self.sync_paused = False
         self.closing = False
         self.startup_sync_pending = bool(settings.get("repo"))
@@ -116,7 +119,20 @@ class MainWindow(QMainWindow):
         self.trash_button.setCheckable(True)
         side.addWidget(self.all_button)
         side.addWidget(self.trash_button)
-        side.addSpacing(16)
+        self.archive_button = button("▣   归档", lambda: self.set_location(archived=True), "nav")
+        self.archive_button.setCheckable(True)
+        side.addWidget(self.archive_button)
+        folder_row = QHBoxLayout()
+        self.folder_picker = QComboBox()
+        self.folder_picker.setToolTip("选择文件夹查看其中笔记；右键笔记可移入或移出。")
+        self.folder_picker.addItem("文件夹…", None)
+        self.folder_picker.currentIndexChanged.connect(self.select_folder)
+        folder_row.addWidget(self.folder_picker, 1)
+        self.folder_button = button("文件夹", self.open_folder_manager, "compact")
+        self.folder_button.setToolTip("打开文件夹管理：创建、重命名、删除及查看内容")
+        folder_row.addWidget(self.folder_button)
+        side.addLayout(folder_row)
+        side.addSpacing(8)
         self.assistant_button = button("✧   AI 笔记助手", self.open_assistant, "nav")
         side.addWidget(self.assistant_button)
         side.addStretch()
@@ -165,8 +181,17 @@ class MainWindow(QMainWindow):
         self.search_mode = QComboBox()
         self.search_mode.addItems(["关键词", "语义搜索", "合并结果"])
         self.search_mode.currentIndexChanged.connect(self.search_mode_changed)
+        self.search_scope = QComboBox()
+        self.search_scope.setObjectName("searchScope")
+        self.search_scope.setToolTip("搜索范围：全部笔记、归档、文件夹或全局；不含回收站。")
+        self.search_scope.setMaximumWidth(165)
+        self.search_scope.addItem("全部笔记", "inbox")
+        self.search_scope.addItem("归档", "archive")
+        self.search_scope.addItem("全局搜索", "global")
+        self.search_scope.currentIndexChanged.connect(self.search_scope_changed)
         self.search_button = button("搜索", self.search, "primary")
         search_row.addWidget(self.query, 1)
+        search_row.addWidget(self.search_scope)
         search_row.addWidget(self.search_mode)
         search_row.addWidget(self.search_button)
         self.debounce = QTimer(self)
@@ -245,14 +270,8 @@ class MainWindow(QMainWindow):
         search_row.setContentsMargins(0, 0, 0, 0)
         self.query.setPlaceholderText("搜索标题、正文、标签…")
         self.editor_layout.addWidget(self.search_panel)
-        self.editor_meta = QLabel("新笔记 · 先记下来，再慢慢整理")
+        self.editor_meta = QLabel("")
         self.editor_meta.setObjectName("muted")
-        meta_row = QHBoxLayout()
-        meta_row.addWidget(self.editor_meta, 1)
-        self.pin_button = button("置顶", self.toggle_pin)
-        self.pin_button.setCheckable(True)
-        meta_row.addWidget(self.pin_button)
-        self.editor_layout.addLayout(meta_row)
         self.title = QLineEdit()
         self.title.setObjectName("title")
         self.title.setPlaceholderText("给这个想法起个标题")
@@ -273,18 +292,37 @@ class MainWindow(QMainWindow):
         self.body.setObjectName("body")
         self.body.setPlaceholderText("从这里开始。\n\n一段记录，一个念头，或一份值得留下的文字。\n所有内容先存本地，没有网络也可以安心记录。")
         self.body.setTabStopDistance(32)
+        self.fullscreen_button = button("⛶", self.open_fullscreen_editor, "compact")
+        self.fullscreen_button.setToolTip("最大化文本编辑 · 保留边框与复制粘贴")
+        self.fullscreen_button.setAccessibleName("全屏编辑文本")
+        self.fullscreen_button.setCheckable(True)
+        editor_tools = QWidget()
+        tools_layout = QHBoxLayout(editor_tools)
+        tools_layout.setContentsMargins(0, 0, 0, 0)
+        tools_layout.setSpacing(5)
+        tools_layout.addWidget(self.fullscreen_button)
+        tools_layout.addWidget(self.body.split_button)
+        self.pdf_button = button("导出 PDF", self.export_pdf, "compact")
+        tools_layout.addWidget(self.pdf_button)
+        self.body.tabs.setCornerWidget(None, Qt.Corner.TopRightCorner)
+        self.body.split_button.setParent(editor_tools)
+        self.body.split_button.show()
+        self.body.layout().insertWidget(0, editor_tools, 0, Qt.AlignmentFlag.AlignRight)
         self.editor_layout.addWidget(self.body, 1)
         self.word_count = QLabel("0 字 · 尚未保存")
         self.word_count.setObjectName("muted")
-        self.editor_layout.addWidget(self.word_count)
+        statistics = QHBoxLayout()
+        statistics.addWidget(self.word_count)
+        statistics.addStretch()
+        statistics.addWidget(self.editor_meta)
+        self.editor_layout.addLayout(statistics)
         actions = QHBoxLayout()
-        self.save_button = button("保存笔记   Ctrl+S", self.save_note, "primary")
+        self.save_button = button("提交", self.submit_note, "primary")
+        self.save_button.setToolTip("保存并切换到新笔记；按设置生成 AI 标题、分类与标签。Ctrl+S 仅保存当前内容。")
         self.classify_button = button("✧ 分类建议", self.classify_note)
         self.history_button = button("历史版本", self.show_history)
-        self.delete_button = button("移到回收站", self.delete_note, "danger")
-        self.purge_button = button("彻底删除", self.purge_current, "danger")
-        self.purge_button.setVisible(False)
-        for item in (self.save_button, self.classify_button, self.history_button, self.delete_button, self.purge_button):
+        self.save_version_button = button("保存版本", self.save_manual_version)
+        for item in (self.save_button, self.save_version_button, self.history_button, self.classify_button):
             actions.addWidget(item)
         actions.addStretch()
         self.editor_layout.addLayout(actions)
@@ -296,7 +334,7 @@ class MainWindow(QMainWindow):
         for field in (self.title, self.category, self.tags):
             field.textChanged.connect(self.mark_dirty)
         self.body.textChanged.connect(self.mark_dirty)
-        for keys, function in (("Ctrl+S", self.save_note), ("Ctrl+N", self.new_note), ("Ctrl+F", self.query.setFocus), ("Ctrl+\\", self.toggle_note_list)):
+        for keys, function in (("Ctrl+S", self.save_note), ("Ctrl+N", self.new_note), ("Ctrl+F", self.query.setFocus), ("Ctrl+\\", self.toggle_note_list), ("Esc", self.exit_focus_mode)):
             action = QAction(self)
             action.setShortcut(QKeySequence(keys))
             action.triggered.connect(function)
@@ -316,6 +354,79 @@ class MainWindow(QMainWindow):
         self.usage_timer.setInterval(30_000)
         self.usage_timer.timeout.connect(self.refresh_usage_label)
         self.usage_timer.start()
+
+    def open_fullscreen_editor(self):
+        active = bool(getattr(self, '_focus_mode', False))
+        if not active:
+            self._focus_state = {
+                'maximized': self.isMaximized(), 'geometry': self.saveGeometry(),
+                'sidebar': self.sidebar.isVisible(), 'notes': self.notes_panel.isVisible(),
+                'header': self.header_panel.isVisible(),
+            }
+            self._focus_hidden = [self.sidebar, self.notes_panel, self.header_panel,
+                                  self.search_panel, self.title, self.category, self.tags]
+            for widget in self._focus_hidden:
+                widget.hide()
+            self.editor_layout.setContentsMargins(0, 0, 0, 0)
+            self.fullscreen_button.setChecked(True)
+            self.fullscreen_button.setText("⤢")
+            self.fullscreen_button.setToolTip("退出专注全屏 · Esc")
+            self.showMaximized()
+        else:
+            for widget in self._focus_hidden:
+                widget.show()
+            state = self._focus_state
+            self.sidebar.setVisible(state['sidebar'])
+            self.notes_panel.setVisible(state['notes'])
+            self.header_panel.setVisible(state['header'])
+            self.editor_layout.setContentsMargins(22 if state['notes'] else 0, 0, 0, 0)
+            self.fullscreen_button.setChecked(False)
+            self.fullscreen_button.setText("⛶")
+            self.fullscreen_button.setToolTip("专注全屏编辑 · Esc 返回")
+            if not state['maximized']:
+                self.showNormal()
+                self.restoreGeometry(state['geometry'])
+        self._focus_mode = not active
+        # This is the very same NoteEditor, including preview pages and undo stack.
+        if self.body.tabs.currentIndex() == 0:
+            self.body.source.setFocus()
+
+    def export_pdf(self):
+        if self.saving_note or self.maintenance_busy:
+            return
+        title = self.title.text().strip() or '拾页笔记'
+        filename = ''.join(character for character in title if character not in '<>:"/\\|?*')[:80] or '拾页笔记'
+        path, _ = QFileDialog.getSaveFileName(self, "导出整篇预览为 PDF", filename + '.pdf', "PDF 文档 (*.pdf)")
+        if not path:
+            return
+        if not path.lower().endswith('.pdf'):
+            path += '.pdf'
+        if Path(path).resolve() == self.store.path.resolve():
+            return error(self, '不能覆盖笔记数据库。')
+        theme_name, accepted = QInputDialog.getItem(self, "PDF 导出配色", "选择导出主题（白色背景）", ['经典黑色', '浅色绿色主题'], 0, False)
+        if not accepted:
+            return
+        pdf_theme = 'black' if theme_name == '经典黑色' else 'green'
+        from .pdf_export import export_note_pdf
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.statusBar().showMessage('正在排版整篇预览并导出 PDF；长文可能需要一些时间…')
+        try:
+            export_note_pdf(Path(path), self.body.toPlainText(), self.body.image, title=title, theme=pdf_theme)
+            self.statusBar().showMessage('PDF 已导出，包含整篇正文而非当前预览页。', 10000)
+        except Exception as exc:
+            error(self, exc)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def exit_focus_mode(self):
+        if getattr(self, '_focus_mode', False):
+            self.open_fullscreen_editor()
+
+    def submit_note(self):
+        return self.save_note(auto_ai=True, new_blank=True)
+
+    def save_manual_version(self):
+        return self.save_note(save_version=True)
 
     def apply_theme(self, name):
         name = normalize_theme(name)
@@ -409,9 +520,9 @@ class MainWindow(QMainWindow):
         self.sync_service.protected_ids = frozenset({self.current["id"]}) if self.current else frozenset()
         self.word_count.setText(f"{self.body.source.document().characterCount() - 1:,} 字 · 有未保存修改")
 
-    def guard(self, auto_ai=True):
-        if self.saving_note:
-            self.statusBar().showMessage("本地保存尚未完成，请稍候；当前草稿不会丢失。", 5000)
+    def guard(self, auto_ai=False):
+        if self.saving_note or self.maintenance_busy:
+            self.statusBar().showMessage("本地保存或维护尚未完成，请稍候；当前草稿不会丢失。", 5000)
             return False
         if not self.dirty:
             return True
@@ -429,6 +540,10 @@ class MainWindow(QMainWindow):
             return
         self.current = None
         self.trash = False
+        self.location_folder = None
+        self.location_archived = False
+        self.archive_button.setChecked(False)
+        self._follow_location_search_scope()
         self.all_button.setChecked(True)
         self.trash_button.setChecked(False)
         self.heading.setText("我的笔记")
@@ -444,6 +559,7 @@ class MainWindow(QMainWindow):
         self.loading = True
         note = self.current or {}
         self.title.setText(note.get("title", ""))
+        self._auto_title_pending = False
         self.body.setPlainText(note.get("body", ""))
         self.category.setText(note.get("category", ""))
         self.tags.setText(", ".join(note.get("tags", [])))
@@ -454,23 +570,27 @@ class MainWindow(QMainWindow):
         self.save_button.setEnabled(not readonly)
         self.classify_button.setEnabled(not readonly)
         self.history_button.setEnabled(bool(note))
-        self.delete_button.setEnabled(bool(note))
-        self.pin_button.setEnabled(bool(note) and not readonly)
-        self.pin_button.setChecked(bool(note.get("pinned")))
-        self.pin_button.setText("已置顶 · 取消" if note.get("pinned") else "置顶")
-        self.purge_button.setVisible(readonly)
-        self.purge_button.setEnabled(readonly)
-        self.delete_button.setText("恢复笔记" if readonly else "移到回收站")
+        self.save_version_button.setEnabled(not readonly)
         self.dirty = False
         self.sync_service.protected_ids = frozenset()
         self.loading = False
         self.word_count.setText(f"{self.body.source.document().characterCount() - 1:,} 字 · {'已保存到本地' if note else '尚未保存'}")
 
-    def save_note(self, checked=False, auto_ai=True, new_blank=True):
-        if self.saving_note:
+    def after_local_save(self, saved, version_saved=False):
+        self.editor_meta.setText(f"创建 {short_date(saved['created_at'])}  ·  修改 {short_date(saved['updated_at'])}")
+        self.history_button.setEnabled(True)
+        self.word_count.setText(f"{self.body.source.document().characterCount() - 1:,} 字 · 已保存到本地")
+        self.statusBar().showMessage("当前内容已保存到本机。" + (" 已手动保存版本。" if version_saved else ""), 7000)
+
+    def save_note(self, checked=False, auto_ai=False, new_blank=False, *, save_version=False):
+        if self.saving_note or self.maintenance_busy:
             return False
         if self.current and self.current["deleted"]:
             return False
+        if not self.title.text().strip():
+            self._auto_title_pending = True
+        elif self.current is None or self.title.text() != self.current.get('title'):
+            self._auto_title_pending = False
         # Long documents are committed off the GUI thread. The editor stays intact
         # until SQLite confirms success, so failures cannot lose the user's draft.
         if self.body.source.document().characterCount() > 20_000:
@@ -484,8 +604,10 @@ class MainWindow(QMainWindow):
                 return False
             previous = dict(self.current) if self.current else None
             images = self.body.images_for_save()
+            needs_title = bool(getattr(self, '_auto_title_pending', False))
             self.saving_note = True
             self.save_button.setEnabled(False)
+            self.save_version_button.setEnabled(False)
             self.body.setReadOnly(True)
             self.title.setReadOnly(True)
             self.category.setReadOnly(True)
@@ -493,11 +615,15 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("正在本地保存长文，内容完整保留…")
             store = self.store
             def commit():
-                return store.save(title, body, category, tags, previous["id"] if previous else None,
+                note = store.save(title, body, category, tags, previous["id"] if previous else None,
                                   previous["updated_at"] if previous else None, images=images)
+                if save_version:
+                    store.save_version(note['id'], expected=note['updated_at'])
+                return note
             def unlock():
                 self.saving_note = False
                 self.save_button.setEnabled(True)
+                self.save_version_button.setEnabled(True)
                 for field in (self.body, self.title, self.category, self.tags):
                     field.setReadOnly(False)
             def saved(note):
@@ -509,19 +635,20 @@ class MainWindow(QMainWindow):
                     self.new_note()
                 else:
                     self.reload()
-                self.statusBar().showMessage("长文已保存到本地，后台同步将按需处理。", 7000)
+                    self.after_local_save(note, save_version)
+                self.statusBar().showMessage("已提交，正在新笔记中继续记录。" if new_blank else "已保存当前内容。" + (" 已手动保存版本。" if save_version else ""), 7000)
                 self.note_saved.emit(note)
                 if auto_ai and self.settings.get("ai_consent") and self.settings.get("base_url") and self.settings.get("model") and self.settings.secret("api_key"):
                     classify = bool(self.settings.get("auto_classify"))
-                    if not title.strip() or classify:
-                        self.request_classification(note, automatic=True, generate_title=not title.strip(), classify=classify)
+                    if needs_title or classify:
+                        self.request_classification(note, automatic=True, generate_title=needs_title, classify=classify)
             def failed(message):
                 unlock()
                 error(self, "长文保存失败，原草稿仍在编辑器中。\n" + str(message))
             self.jobs.submit(commit, saved, failed)
             return True
         try:
-            needs_title = not self.title.text().strip()
+            needs_title = bool(getattr(self, '_auto_title_pending', False))
             tags = [value.strip().lstrip("#") for value in self.tags.text().replace("，", ",").split(",") if value.strip()]
             previous = self.current
             previous_id = previous["id"] if previous else None
@@ -529,6 +656,8 @@ class MainWindow(QMainWindow):
             saved = self.store.save(self.title.text(), self.body.toPlainText(), self.category.text(), tags,
                                     previous_id, previous_version,
                                     images=self.body.images_for_save())
+            if save_version:
+                self.store.save_version(saved['id'], expected=saved['updated_at'])
             changed = previous is None or saved["updated_at"] != previous_version
             self.current = saved
             self.dirty = False
@@ -540,11 +669,12 @@ class MainWindow(QMainWindow):
                 self.new_note()
             else:
                 self.reload()
-                self.word_count.setText(f"{self.body.source.document().characterCount() - 1:,} 字 · 已保存到本地")
-            self.statusBar().showMessage("已保存到本地，等待下次同步；已新建空白笔记。" if new_blank and changed else "笔记已保存到本地，等待下次同步。" if changed else "内容没有变化，无需新增版本或同步。", 7000)
+                self.after_local_save(saved, save_version)
+            if new_blank:
+                self.statusBar().showMessage("已提交，已切换到新笔记。", 7000)
             if changed and self.settings.get("repo"):
                 self.sync_status.setText("本地有更新 · 等待同步")
-            if changed and auto_ai and self.settings.get("ai_consent") and self.settings.get("base_url") and self.settings.get("model") and self.settings.secret("api_key"):
+            if auto_ai and (changed or new_blank) and self.settings.get("ai_consent") and self.settings.get("base_url") and self.settings.get("model") and self.settings.secret("api_key"):
                 classify = bool(self.settings.get("auto_classify"))
                 if needs_title or classify:
                     self.request_classification(saved, automatic=True, generate_title=needs_title, classify=classify)
@@ -585,7 +715,9 @@ class MainWindow(QMainWindow):
             index = self.category_filter.findData(selected_category)
             self.category_filter.setCurrentIndex(max(index, 0))
         query = self.query.text().strip()
-        notes = self.store.list("" if self.semantic is not None else query, self.category_filter.currentData() or "", self.time_filter.currentData() or 0, self.trash, summary=True)
+        notes = self.store.list("" if self.semantic is not None else query, self.category_filter.currentData() or "", self.time_filter.currentData() or 0, self.trash, summary=True,
+                                **self.search_location_options())
+        self.refresh_folders()
         if self.sort_ascending:
             notes.sort(key=lambda note: (not bool(note.get('pinned')), note['updated_at']))
         if self.semantic is not None:
@@ -621,6 +753,9 @@ class MainWindow(QMainWindow):
                 self.list_widget.verticalScrollBar().setValue(self.list_widget.verticalScrollBar().value() - top_offset)
             else:
                 self.list_widget.verticalScrollBar().setValue(scroll_value)
+        self.heading.setText("搜索 · " + self.search_scope.currentText() if query and not self.trash else
+                             "回收站" if self.trash else "归档" if self.location_archived else
+                             next((folder['name'] for folder in self.store.folders() if folder['id'] == self.location_folder), "我的笔记"))
         self.count.setText(f"{len(notes)} 条{'已删除' if self.trash else ''}笔记" + (" · 语义结果" if self.semantic is not None else ""))
         self.empty_label.setVisible(not notes)
         self.empty_label.setText("没有匹配的笔记\n试试其他关键词、分类或时间范围。" if query else "这里还没有笔记\n点「写一条笔记」，留住第一个想法。")
@@ -637,9 +772,6 @@ class MainWindow(QMainWindow):
             self.select_all_checkbox.setChecked(total > 0 and selected == total)
         self.select_all_checkbox.setEnabled(total > 0)
         self.count.setText(f"{total} 条" + (f" · 选{selected}" if selected else ""))
-        if self.current and self.current["id"] in self.visible_notes:
-            self.purge_button.setVisible(bool(self.current["deleted"]))
-            self.purge_button.setEnabled(True)
 
     def toggle_select_all(self, checked):
         if checked:
@@ -672,6 +804,21 @@ class MainWindow(QMainWindow):
             action = menu.addAction(label)
             action.setEnabled(enabled)
             action.triggered.connect(lambda checked=False, op=operation: self.bulk_notes(op, ids, expected_versions=expected))
+        menu.addSeparator()
+        if not self.trash:
+            locations = self.store.locations()
+            if self.location_archived or self.location_folder or any(identity in locations for identity in ids):
+                move_out = menu.addAction("移回全部笔记")
+                move_out.triggered.connect(lambda: self.move_selection(ids, expected))
+            if not self.location_archived:
+                archive = menu.addAction("归档")
+                archive.triggered.connect(lambda: self.move_selection(ids, expected, archived=True))
+            folders = menu.addMenu("移入文件夹")
+            for folder in self.store.folders():
+                action = folders.addAction(folder['name'])
+                action.triggered.connect(lambda checked=False, folder_id=folder['id']: self.move_selection(ids, expected, folder_id=folder_id))
+            create = folders.addAction("新建文件夹…")
+            create.triggered.connect(lambda: self.create_folder(ids, expected))
         if self.trash:
             action = menu.addAction("彻底删除…")
             action.triggered.connect(lambda: self.bulk_notes("purge", ids, expected_versions=expected))
@@ -710,7 +857,7 @@ class MainWindow(QMainWindow):
                            "删除后不能在回收站恢复；操作前会保存一份本机备份。已有备份、其他设备和 GitHub 提交历史中的副本不会被抹除，同步后才会更新云端当前库。\n\n确认彻底删除？")
         else:
             explanation = f"将对选中的 {len(ids)} 条笔记执行“{title}”。是否继续？"
-        if not confirm(self, title, explanation):
+        if action not in ('pin', 'unpin') and not confirm(self, title, explanation):
             return
         try:
             result = self.store.bulk(ids, action, expected=expected)
@@ -759,10 +906,132 @@ class MainWindow(QMainWindow):
         self.load_current()
         self.update_selection_controls()
 
+    def open_folder_manager(self):
+        if not self.guard(auto_ai=False):
+            return
+        from .ui_folders import FolderManagerDialog
+        dialog = FolderManagerDialog(self)
+        dialog.exec()
+        folders = {folder['id']: folder for folder in self.store.folders()}
+        if dialog.opened_folder in folders:
+            self.set_location(folder_id=dialog.opened_folder)
+        elif self.location_folder and self.location_folder not in folders:
+            self.set_location()
+        else:
+            if self.current:
+                latest = self.store.get(self.current['id'])
+                if latest and latest['updated_at'] != self.current['updated_at'] and not self.dirty:
+                    self.current = latest
+                    self.load_current()
+            if self.location_folder in folders:
+                self.heading.setText(folders[self.location_folder]['name'])
+            self.reload()
+
+    def refresh_folders(self):
+        with QSignalBlocker(self.folder_picker):
+            self.folder_picker.clear()
+            self.folder_picker.addItem("文件夹…", None)
+            for folder in self.store.folders():
+                self.folder_picker.addItem(folder['name'], folder['id'])
+            self.folder_picker.setCurrentIndex(max(0, self.folder_picker.findData(self.location_folder)))
+        with QSignalBlocker(self.search_scope):
+            scope = self.search_scope.currentData()
+            self.search_scope.clear()
+            self.search_scope.addItem("全部笔记", "inbox")
+            self.search_scope.addItem("归档", "archive")
+            self.search_scope.addItem("全局搜索", "global")
+            for folder in self.store.folders():
+                self.search_scope.addItem("文件夹：" + folder['name'], "folder:" + folder['id'])
+            self.search_scope.setCurrentIndex(max(0, self.search_scope.findData(scope)))
+
+    def search_location_options(self):
+        if not self.query.text().strip():
+            return {'folder_id': self.location_folder, 'archived': self.location_archived}
+        scope = self.search_scope.currentData() or 'inbox'
+        if scope == 'global':
+            return {'all_locations': True}
+        if scope == 'archive':
+            return {'archived': True}
+        if scope.startswith('folder:'):
+            return {'folder_id': scope.split(':', 1)[1]}
+        return {}
+
+    def search_scope_changed(self):
+        self.search_generation += 1
+        self.semantic = None
+        self.reload()
+
+    def _follow_location_search_scope(self):
+        scope = 'archive' if self.location_archived else 'folder:' + self.location_folder if self.location_folder else 'inbox'
+        with QSignalBlocker(self.search_scope):
+            index = self.search_scope.findData(scope)
+            if index >= 0:
+                self.search_scope.setCurrentIndex(index)
+        self.search_scope.setEnabled(not self.trash)
+
+    def select_folder(self):
+        folder_id = self.folder_picker.currentData()
+        if folder_id:
+            self.set_location(folder_id=folder_id)
+
+    def create_folder(self, note_ids=None, expected=None):
+        name, accepted = QInputDialog.getText(self, "新建文件夹", "文件夹名称")
+        if not accepted:
+            return
+        try:
+            folder = self.store.create_folder(name)
+            self.refresh_folders()
+            if isinstance(note_ids, list):
+                self.move_selection(note_ids, expected, folder_id=folder['id'])
+            else:
+                self.set_location(folder_id=folder['id'])
+        except Exception as exc:
+            error(self, exc)
+
+    def set_location(self, folder_id=None, archived=False):
+        if not self.guard():
+            self.refresh_folders()
+            return
+        self.trash = False
+        self.location_folder = folder_id
+        self.location_archived = archived
+        self.refresh_folders()
+        self._follow_location_search_scope()
+        self.current = None
+        self.semantic = None
+        self.all_button.setChecked(not folder_id and not archived)
+        self.trash_button.setChecked(False)
+        self.archive_button.setChecked(archived)
+        folder = next((f for f in self.store.folders() if f['id'] == folder_id), None)
+        self.heading.setText(folder['name'] if folder else "归档" if archived else "我的笔记")
+        self.load_current()
+        self.reload(preserve_selection=False)
+
+    def move_selection(self, ids, expected, *, folder_id='', archived=False):
+        current_id = self.current['id'] if self.current else None
+        was_dirty = self.dirty
+        if not self.guard():
+            return
+        try:
+            versions = dict(expected or {})
+            if was_dirty and current_id in ids:
+                versions[current_id] = self.store.get(current_id)['updated_at']
+            self.store.move_notes(ids, folder_id=folder_id, archived=archived, expected=versions)
+            self.current = None
+            self.load_current()
+            self.reload(preserve_selection=False)
+            self.statusBar().showMessage("已移动笔记；可在对应文件夹、归档或全部笔记中查看。", 7000)
+        except Exception as exc:
+            error(self, exc)
+
     def set_trash(self, value):
         if not self.guard():
             return
         self.trash, self.current, self.semantic = value, None, None
+        self.location_folder = None
+        self.location_archived = False
+        self.archive_button.setChecked(False)
+        self._follow_location_search_scope()
         self.all_button.setChecked(not value)
         self.trash_button.setChecked(value)
         self.heading.setText("回收站" if value else "我的笔记")
@@ -801,7 +1070,8 @@ class MainWindow(QMainWindow):
             if self.trash:
                 raise ValueError("回收站仅支持关键词搜索，恢复笔记后可使用语义搜索。")
             client = self.ai_client()
-            notes = self.store.list(category=self.category_filter.currentData() or "", days=self.time_filter.currentData() or 0)
+            notes = self.store.list(category=self.category_filter.currentData() or "", days=self.time_filter.currentData() or 0,
+                                    **self.search_location_options())
             if not notes:
                 return error(self, "当前筛选范围内没有笔记。")
             if not confirm(self, "语义搜索", f"将把当前范围内 {len(notes)} 条笔记的完整内容分批发送到你配置的 API，由模型判断相关性。可能产生多次调用费用。是否继续？"):
@@ -815,7 +1085,8 @@ class MainWindow(QMainWindow):
                 if generation != self.search_generation:
                     return self.statusBar().showMessage("筛选条件已改变，旧的语义结果未显示，请重新搜索。", 8000)
                 if mode == 2:
-                    for note in self.store.list(query, self.category_filter.currentData() or "", self.time_filter.currentData() or 0):
+                    for note in self.store.list(query, self.category_filter.currentData() or "", self.time_filter.currentData() or 0,
+                                                **self.search_location_options()):
                         matches.setdefault(note["id"], {"score": 0.35, "reason": "关键词匹配"})
                 self.semantic = matches
                 self.reload()
@@ -892,18 +1163,7 @@ class MainWindow(QMainWindow):
     def toggle_pin(self):
         if not self.current or self.current["deleted"]:
             return
-        note_id = self.current["id"]
-        if not self.guard():
-            self.pin_button.setChecked(bool(self.current.get("pinned")))
-            return
-        try:
-            latest = self.store.get(note_id)
-            self.store.set_pinned(note_id, not bool(latest.get("pinned")), expected=latest["updated_at"])
-            self.current = self.store.get(note_id)
-            self.load_current()
-            self.reload()
-        except Exception as exc:
-            error(self, exc)
+        self.bulk_notes("unpin" if self.current.get("pinned") else "pin", [self.current['id']])
 
     def delete_note(self):
         if not self.current or not self.guard():
@@ -937,7 +1197,7 @@ class MainWindow(QMainWindow):
         dialog.setWindowTitle("历史版本 · " + self.current["title"])
         dialog.resize(800, 600)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel("每条笔记独立从第 1 版计数。显示当前版及最近 100 个历史版本；恢复会生成新版本，保留原内容。"))
+        layout.addWidget(QLabel("显示当前工作稿与手动保存的版本。普通保存不新增版本；恢复前请按需点击“保存版本”保留当前内容。"))
         versions = QComboBox()
         for item in records:
             label = f"第 {item['version']} 版" + ("（当前）" if item.get("current") else "")
@@ -955,7 +1215,7 @@ class MainWindow(QMainWindow):
         show()
         def apply():
             item = versions.currentData()
-            if item and not item.get("current") and confirm(dialog, "恢复历史", "用选中版本恢复当前笔记？当前内容会进入历史版本，并生成新版本。"):
+            if item and not item.get("current") and confirm(dialog, "恢复历史", "用选中版本替换当前工作稿？如需保留当前内容，请先取消并点击“保存版本”。"):
                 try:
                     old = json.loads(item["snapshot"])
                     self.current = self.store.save(old["title"], old["body"], old["category"], old["tags"], note_id, self.current["updated_at"])
@@ -997,6 +1257,57 @@ class MainWindow(QMainWindow):
         else:
             self.sync_progress.setRange(0, 0)
             self.progress_label.setText(stage)
+
+    def clear_local_cache(self):
+        self._maintenance(False)
+
+    def reset_account_from_cloud(self):
+        self._maintenance(True)
+
+    def _maintenance(self, restore_cloud):
+        if self.sync_busy or self.jobs.busy or not self.guard(auto_ai=False):
+            return
+        if self.jobs.busy or self.saving_note:
+            return
+        from .maintenance import clear_rebuildable_cache, restore_account_from_cloud
+        active_timers = [timer for timer in (self.timer, self.usage_timer) if timer.isActive()]
+        for timer in active_timers:
+            timer.stop()
+        self.startup_sync_pending = False
+        self.maintenance_busy = True
+        self.centralWidget().setEnabled(False)
+        self.statusBar().showMessage("正在从远端恢复当前账号…" if restore_cloud else "正在清理可重建缓存…")
+        def done(result):
+            self.maintenance_busy = False
+            self.centralWidget().setEnabled(True)
+            if restore_cloud:
+                self.current = None
+                self.dirty = False
+                self.settings_sync_pending = False
+                self.settings_login_pending = False
+                self.skip_history_migration_on_restart = True
+                self.switch_account_requested = True
+                self.close()
+            else:
+                for timer in active_timers:
+                    timer.start()
+                self.statusBar().showMessage(f"已清理 {result['files']} 个缓存文件；笔记、账号和备份均保留。", 10000)
+        def failed(message):
+            if str(message).startswith("维护回滚未完成"):
+                self.sync_paused = True
+                self.settings_sync_pending = False
+                self.settings_login_pending = False
+                self.statusBar().showMessage("恢复未完成，请保留目录并退出后处理，当前已停止编辑与同步。")
+                error(self, message)
+                return
+            self.maintenance_busy = False
+            self.centralWidget().setEnabled(True)
+            for timer in active_timers:
+                timer.start()
+            error(self, message)
+        operation = (lambda: restore_account_from_cloud(self.store, self.settings)) if restore_cloud else (
+            lambda: clear_rebuildable_cache(self.store.root))
+        self.jobs.submit(operation, done, failed)
 
     def open_settings(self):
         from .ui_settings import SettingsDialog
@@ -1073,7 +1384,7 @@ class MainWindow(QMainWindow):
 
     def start_sync(self, checked=False, automatic=False, resolution=None, check_remote=False):
         # Do not start background replacement while a modal preview/settings editor is open.
-        if self.closing or self.sync_busy or QApplication.activeModalWidget() is not None:
+        if self.closing or self.maintenance_busy or self.sync_busy or QApplication.activeModalWidget() is not None:
             return False
         if automatic and (self.sync_paused or not self.settings.get("repo")):
             return False
