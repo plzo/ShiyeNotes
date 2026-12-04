@@ -34,15 +34,46 @@ def main():
         if not instance_lock.tryLock(100):
             QMessageBox.information(None, APP_NAME, "这个数据目录已经由另一个拾页窗口打开。请回到已有窗口继续使用。")
             return 0
-        settings = Settings(root)
-        app.setPalette(palette_for(settings.get("theme", "light")))
-        app.setStyleSheet(style_for(settings.get("theme", "light")))
-        store = Store(root)
-        window = MainWindow(store, settings)
-        window.show()
-        code = app.exec()
-        instance_lock.unlock()
-        return code
+        from shiye.accounts import AccountManager
+        from shiye.ui_login import select_session
+        manager = AccountManager(root)
+        while True:
+            app.setQuitOnLastWindowClosed(False)
+            # Only account metadata and the PIN dialog exist before verification.
+            # Never construct Store/MainWindow or schedule note sync on this path.
+            record = select_session(manager)
+            if record is None:
+                instance_lock.unlock()
+                return 0
+            profile = manager.profile_root(record)
+            settings = Settings(profile)
+            app.setPalette(palette_for(settings.get("theme", "light")))
+            app.setStyleSheet(style_for(settings.get("theme", "light")))
+            store = Store(profile)
+            window = MainWindow(store, settings)
+            window.account_manager = manager
+            window.account_record = record
+            document = manager.load_local_lock(record)
+            window.setWindowTitle(APP_NAME + " · " + (document or {}).get('username', record['login']) + " · " + manager.account_label(record))
+            if record.get('kind') == 'local':
+                window.sync_button.setText("↻   启用同步")
+                window.sync_button.setToolTip("当前仅本地使用；在设置中绑定 GitHub Token，可保留笔记并启用同步。")
+                window.sync_status.setText("仅本地保存 · 未连接 GitHub")
+            window.switch_account_requested = False
+            window.show()
+            app.setQuitOnLastWindowClosed(True)
+            code = app.exec()
+            switch_requested = window.switch_account_requested
+            # Destroy widgets while QApplication and its event dispatcher still
+            # exist; native accessibility clients may retain window providers.
+            # Leaving dialogs/editors to Python shutdown races Qt finalization.
+            window.deleteLater()
+            from PySide6.QtCore import QCoreApplication, QEvent
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            del window
+            if not switch_requested:
+                instance_lock.unlock()
+                return code
     except Exception as exc:
         QMessageBox.critical(None, APP_NAME, "软件启动失败，未删除任何笔记。\n\n" + str(exc))
         return 1

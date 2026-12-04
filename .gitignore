@@ -20,3 +20,6 @@ __pycache__/
 **/settings.json
 **/sync-state.json
 **/pending-sync.json
+**/account-index.json
+**/account-lock.json
+**/account-lock-state.json

@@ -1,7 +1,7 @@
 # 项目协作说明
 
 ## 范围与约定
-- 项目根目录为本文件所在目录；个人桌面 AI 记事本「拾页 · AI Notes」，不初始化 Git 仓库，不自动提交或推送。
+- 项目根目录为本文件所在目录；个人桌面 AI 记事本「拾页 · AI Notes」，已有 Git 仓库，保留现有历史；不自动提交或推送。
 - 优先支持 Windows，交付不依赖目标机 Python/Node 环境的便携版和向导安装版；安装默认位置为 `D:\software` 下的软件目录，并创建快捷方式。
 - 正式源代码、必要测试及构建脚本纳入版本管理准备；构建工具、虚拟环境、缓存、发布包统一在 `local-only/`。代理临时实验在根目录 `.agent-artifacts/`，两者均须忽略。
 - README 和使用文档面向使用者；开发与维护知识集中在本文件，避免过程日志。
@@ -15,13 +15,15 @@
 - 构建测试只使用隔离的测试数据，不触碰真实用户笔记，不实际发布到 GitHub，也不调用收费大模型接口。
 
 ## 技术栈与入口
-- Python 3.12+ / PySide6 6.8.3 / 标准库 sqlite3、urllib。`main.py` 初始化数据目录、QLockFile 单实例、Settings、Store、MainWindow；用 PyInstaller onedir 打包 Windows x64，不依赖 WebView。
+- Python 3.12+ / PySide6 6.8.3 / 标准库 sqlite3、urllib。`main.py` 初始化数据根目录、QLockFile 单实例后先由 `accounts.py`/`ui_login.py` 选择账号及验证，成功才构造该 profile 的 Settings、Store、MainWindow；用 PyInstaller onedir 打包 Windows x64，不依赖 WebView。
 - `shiye/ui_main.py` 主界面及同步调度；`ui_settings.py` API/GitHub 设置；`ui_assistant.py` 限定范围的对话；`ui_common.py` 工作线程回调与确认预览。GUI 操作只能在 Qt 主线程做，网络在 Jobs 工作线程做。
-- `store.py` CRUD/置顶/历史/PNG图片/快照/备份/AI 事务，schema user_version=2（兼容读入v1并迁移；1.2–1.8本地schema不变）；`sync.py` GitHub协议与笔记、AI配置独立状态机；`ai.py` classify/enrich自动标题及结果白名单；`config.py` 设置/DPAPI/配置迁移；`network.py` HTTPS及无重定向传输。
+- `store.py` CRUD/置顶/历史/PNG图片/快照/备份/AI 事务，schema user_version=2（兼容读入v1并迁移；1.2–1.10本地schema不变）；`sync.py` GitHub协议与笔记、AI配置独立状态机；`ai.py` classify/enrich自动标题及结果白名单；`config.py` 设置/DPAPI/配置迁移；`network.py` HTTPS及无重定向传输。
 - history.seq仅全库内部流水号，UI用history().version与version(note_id)=历史数+1，各笔记从1独立计数，显示当前及最近100历史，不重写旧data/digest。
 - Store.list(summary=True)用于主列表/助手选择列表，SQL只返回正文前400字符；搜索WHERE仍匹配完整body，AI发起后get完整所选内容，禁止把摘要当AI全文。分类distinct查询避免另读全库。相同归一化标题/正文/分类/标签保存或AI建议不写历史/mtime，不制造同步dirty，仍先执行乐观锁。
 - Store.bulk(ids, action, expected)支持trash/restore/pin/unpin/purge；BEGIN IMMEDIATE后校验全部ID/视图/expected，单事务；no-op不写历史。purge备份失败全不删，共享与其他历史图片须保护。默认标题去常见Markdown标记及空白规范化前24字符。
 - 主列表ExtendedSelection，Ctrl/Shift及Ctrl+A原生支持；全选仅当前筛选结果，刷新按ID保留选择。setCurrentItem必须传NoUpdate，不可破坏多选；guard前捕获ID，不能在重建后解引用旧QListWidgetItem。Delete快捷键只绑定列表并触发确认，不能全局截走正文删除键。批量操作expected绑定用户看到的updated_at，编辑草稿先guard再刷新当前项版本。
+- `note_list.py` NoteList使用ScrollPerPixel、110ms OutCubic角度滚轮过渡，触控板pixelDelta直接应用，拖动/按键停动画；uniform大小有界。主列表按当前结果连续编号，非持久ID/历史号；本机list_sort desc/asc（置顶优先，语义结果仍相关度优先）、list_view_mode summary/titles，约82/36px行高、单行title，源码标题规范化空白，hover完整标题/时间/摘要。reload重建前捕获topID/offset及多选，恢复滚动锚点；不得解引用clear后的item。仅notesList特定style紧凑，不全局改变助手/历史列表。
+- 自1.10列表上方仅分类/时间筛选、全选QCheckBox/计数/时间↑↓小按钮/摘要开关两行；搜索放editor_panel顶部不占列表竖向空间。无批量按钮和多选提示行，Ctrl/Shift/Ctrl+A及列表Delete保留。右键NoteList仅接管按下/释放不切currentItem，QMenu.popup非阻塞；已选行保多选，未选行只select不load草稿；动作绑定打开时ID/expected版本，后台reload不能把确认升级到新版本。右键置顶/取消/删除，回收站恢复/purge，仍走bulk确认、乐观锁和备份。全选仅筛选结果、原生选择变化更新checkbox且不发clicked。
 - 长文性能：输入changed只能document.characterCount/blockCount，不能每键toPlainText复制全文。隐藏preview不setMarkdown；>30k字/>600blocks/密集表格/超长行走分页（12k字/150行/180cells每页），只排当前页，完整源码不截断，超大fence可纯文本页。单页排版禁中间layout，用完恢复。setPlainText短Markdown才自动preview，长文源码初始。
 - MainWindow.save_note长文>20k异步SQLite commit，保存中保留原稿、短暂只读直到确认，失败原稿不清。保存成功不要load_current再清空（会反复排长文）；只新建空白一次。guard遇saving_note不能继续导航/退出，async完成后用户再操作，禁止把调度成功误当落库完成。
 - `theme.py` normalize_theme/style_for/palette_for支持light/dark，默认light且非法值回light，STYLE/dark_palette仅旧兼容别名。main.py按本机Settings.theme给app，MainWindow也显式设；Settings外观保存立即apply_theme。NoteEditor默认light，set_theme不setPlainText、不丢sourcecursor/selection/undo/revision/草稿图片/分页；hidden只改样式+失效cache，visible仅当前boundedpage重排保scroll。Qt repolish可恢复旧隐式palette，editor受保护PaletteChange/StyleChange需维持当前theme。theme是本机偏好不扩云协议。
@@ -52,21 +54,38 @@
 - `network.py` Transport(proxy_url)仅HTTP/HTTPS代理，''系统/环境、direct直连，拒绝凭据/SOCKS/PAC；保TLS校验/无跨host重定向，用thread-local opener。github_proxy仅本机不随AI配置导出，GitHub真实请求20s/fake签名不加timeout。设置网络页匿名test_connection仅官方/meta/rate_limit，无Token笔记；错误分类timeout/refused/TLS/DNS/HTTP并脱敏，403有响应不是超时且不等于Token失效。
 - 浏览器入口只打开官方GitHub登录/Token创建页，不等于OAuth回调。用户没有提供OAuth Client ID；不能直接用账号密码调用GitHub API，不收集密码、不借用其他应用ID。以后补OAuth须用本产品注册标识。
 
+## 账号与登录（1.9–1.10）
+- 用户于2026-12-03最终明确：新账号默认无密码，自动显示名用户N（本机索引最大N+1）；未设密码选账号即进入。只有设置页主动填写用户名+6位ASCII数字PIN才启用，前导零保留；已有PIN改名/改密码验证原PIN。用户名/PIN与GitHub账号对应，私有仓库 `account-lock.json` 明文可读，pin空字符串表示未启用；PAT永不入该文件/历史/日志。本功能只是界面门槛，不加密数据库、备份或云端，不防本地文件访问或旧客户端。
+- `account-index.json` 仅公开login/username/path/active；新库位于数据根accounts/<规范login>，每库独立Settings/DPAPI/Sync/base/cache；原账号legacy path='.'原位保留。严格拒绝损坏索引/锁、跨目录/账号、链接及junction，不将损坏当未设密码。root QLockFile覆盖所有profile。
+- startup仅账号元数据/锁和Settings，未通过前不得实例化Store/MainWindow、读标题列表/正文/历史或启动笔记同步。新Token先验证私有repo+读取remote锁，远端PIN通过后才登记protected profile，避免取消/崩溃留下默认空PIN索引；register_verified_remote先落锁后公开index。无密码账号不弹强制设置流程。
+- 新用户Token建/复用ai-notes；已有账号离线使用本机锁；换机Token先恢复remote用户名/锁并验证，有效remote SHA/digest以remember_verified_remote记基线，避免进入后立刻改PIN被当首次分叉。legacy首次检查remote无锁才补默认无PIN doc；未绑定的旧离线库由已验证Token账号明确选择原位绑定，否则留旧库建独立profile。
+- sync_account_lock是独立小文件CAS状态机，空PIN doc也同步用户名，无doc零请求；account-lock-state.json仅repo/SHA/digest/pending摘要，local与remote双改/删除/不确定回执不匹配拒绝覆写。读取/发布均私有校验，发布前重新verifyprivate，固定blobSHA/大小/白名单校验。无笔记变化同HEAD且lock摘要已确认可跳过锁GET，不破坏轻量no-op；has_pending_changes仅读小锁hash，PIN/用户名变更即使AI同步关闭也待同步。
+- 自1.10无需Token可选仅本地：最多一个kind=local、login='local:default'（仅metadata非Gitlogin）、path='local-account'身份，register_local仅建metadata/lock不读Store；本地锁v2含kind/account_id，Git锁v1/AI协议不变。旧索引继续可读，缺失/损坏local或非legacy锁failclosed；Git传输validator拒绝local锁，sync_account_lock本地disabled零请求。本地可独立改名或设PIN且仅本机留存，设置不排远端任务；main标题用account_label，未绑定显示启用同步。
+- 本地后续可配置Token启用同步：Settings.bind_local_account先guard(auto_ai=False)/jobs空闲、本地PIN、Token、remotePIN并确认AIKey/PIN可读历史及双副本；bind_local_verified后台SQLite backup复制notes.db及settings/secrets至新Gitprofile，原local含备份/缓存完全不动，目标不继承sync/cache/旧基线；已有同Gitprofile或目标拒覆盖。remote锁验证后优先，否则沿local用户名/PIN成Git锁，AI显式rebind，index最后发布active新Git。复制停timer/usage/startupsync并禁旧窗，完成销毁旧session再验证新Git，不能原地把当前local Store指向remote。原local仍可选但后续两份独立，不自动互合。旧未绑定根库不因local选择被接管，提供打开原目录及备份恢复说明。
+- settings profile模式不允许原地换Token指向另一repo，改走账号选择；切换前guard(auto_ai=False)并等待所有jobs（含同步），关闭销毁旧窗口后再验证新账号，不能让旧回调写新库。Qt启动/切号选择期间quitOnLastWindowClosed=False，主窗口期间True。
+
 ## 运行、测试与构建
 ```bat
 python -m venv local-only\venv
 local-only\venv\Scripts\python.exe -m pip install --cache-dir local-only\pip-cache -r requirements.txt
 local-only\venv\Scripts\python.exe -B main.py
-local-only\venv\Scripts\python.exe -B -m unittest discover -s tests -v
+local-only\venv\Scripts\python.exe -B scripts\run_tests.py quick
+local-only\venv\Scripts\python.exe -B scripts\run_tests.py ui
+local-only\venv\Scripts\python.exe -B scripts\run_tests.py full
+local-only\venv\Scripts\python.exe -B scripts\run_tests.py changed shiye\store.py --list
 build-portable.cmd
 build-installer.cmd
 ```
 - 两个根 CMD 可独立构建，各自 `--check` 只做静态检查，不构建。构建前需要上述开发依赖（最终用户不需要）。不自动下载工具。
 - Inno Setup 6 ISCC 定位顺序支持 ISCC_PATH、PATH、注册表、`local-only/tools/InnoSetup6/ISCC.exe` 与常见路径；没有则清晰报错。不得在无授权情况下下载执行安装器或改全局配置。此开发机编译器是用户授权后从官网所链官方 GitHub release 安装到项目 local-only，不能假设其他电脑已有。
-- `scripts/build_windows.py` 构建编排，`generate_icon.py` 从原创设计生成 ICO；`packaging/shiye.spec` 显式排除无关 Qt；`shiye.iss` 中文/英文安装向导，`ChineseSimplified.isl` 保留上游署名。版本号目前在 `shiye/__init__.py`、构建脚本、spec 和 iss 均为 1.8.0，升级时保持一致，保持安装器AppId不变。
-- 包输出 `local-only/release/ShiyeNotes-1.8.0-windows-x64-portable.zip`、`ShiyeNotes-1.8.0-windows-x64-setup.exe`。构建目录在 local-only/build，各模式隔离；清理前审查目标，绝不能删除真实 portable data。
-- Windows Qt测试真实显示窗口，隔离.agent-artifacts；373项含经典sidebar恢复/最小宽/列表折叠、亮深主题13及已有存储、网络、长文、设置同步。test_toolbar_theme保留文件名但断言现sidebar/header_panel，不再要求顶部导航，防复制旧布局约定。Windows目录handle暂态占用tests.fs_helpers有限重试失败仍抛，不忽略功能失败。
+- `scripts/build_windows.py` 构建编排，`generate_icon.py` 从原创设计生成 ICO；`packaging/shiye.spec` 显式排除无关 Qt；`shiye.iss` 中文/英文安装向导，`ChineseSimplified.isl` 保留上游署名。版本号目前在 `shiye/__init__.py`、构建脚本、spec 和 iss 均为 1.10.0，升级时保持一致，保持安装器AppId不变。
+- 包输出 `local-only/release/ShiyeNotes-1.10.0-windows-x64-portable.zip`、`ShiyeNotes-1.10.0-windows-x64-setup.exe`。构建目录在 local-only/build，各模式隔离；清理前审查目标，绝不能删除真实 portable data。
+- 测试分层由scripts/test_manifest.py显式列文件依赖；未知test文件报错，changed未映射保守full。run_tests.py默认quick完整后端+4取消退出（无QtWidgets），ui独立Qt，full全部含模拟RTT；--list仅AST不执行，不能说通过。临时数据强制.agent-artifacts/test-runs，日志/逐项耗时local-only/test-results；skip算incomplete非通过。安全关键测试不为减数删除，迭代定向、发布full。
+- 2026-12-03按用户精确批准清理2,960,249,251 bytes可重建产物：旧release仅portableZIP，1.8两类包及解压整树保留；旧解压剩余data/授权/备份及陌生文件原样迁local-only/preserved-account-data/<原目录>，逐文件hash核验。不是删除用户笔记；venv和Inno本地工具保留。后续清理仍重新审查，不复跑扩大旧清理脚本目标。
+- Windows Qt测试真实显示窗口，隔离.agent-artifacts；当前454项（账号52、账号UI20、列表9及原373），含经典sidebar/最小宽/折叠、亮深主题及已有存储、网络、长文、设置同步。test_toolbar_theme保留文件名但断言现sidebar/header_panel，不再要求顶部导航，防复制旧布局约定。Windows目录handle暂态占用tests.fs_helpers有限重试失败仍抛，不忽略功能失败。
 - Git Bash 调cmd需 `MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c 'D:\yang.xie\workspace\notebook\build-portable.cmd'`（使用当前项目真实绝对路径，installer同理）；否则MSYS可能转换 /c 导致只打开提示符，或cmd未继承预期cwd。exit0不代表构建，必须检查实际发布文件及构建输出。
 - 2026-12-03 v1.8经典布局对照隔离启动1.5.0发布包和截图核对，backend/schema/config未回退；373项完整回归复跑通过，定向23项通过，两类根脚本构建成功。最终ZIP解压EXE验证列表折叠恢复/存储窗口、授权长文保存回读、网络阻塞继续保存且约0.74s退出、批量回收恢复/purge及备份通过。源码窗口亮深切换通过；发布EXE外观页UIA模态驱动超时，不能记为发布主题切换通过。真实GitHub/收费AI/跨实体设备及安装卸载未验收。
+- 1.9验证：最终账号/列表源码完整429项64.82s通过且0skip；两类根脚本构建成功，最终ZIP未含DB/settings/密钥/账号配置。Windows UIA实际解压EXE以隔离合成账号验证错误PIN无主窗、正确PIN后保存回读、设置页切换销毁旧窗再验证及正常退出；屏幕CopyFromScreen无效handle，未宣称发布截图通过，源码Qt.grab摘要/单行模式已看图。新增首次登录帮助链接仅做定向UI复跑；真实GitHub/收费AI/实体换机及安装卸载仍未验收。源码venv Python启动器可能另起子进程，UIA应使用实际窗口PID；frozen直接EXE无此问题。设置模态在UIA为主窗Window子级，不能只RootChildren找；单控件枚举在PowerShell会展开成单AutomationElement，数组索引处理。
+- 1.10验证：紧凑列表/右键/全选/Delete定向30项通过，账号52+UI20通过；完整454项59.87s通过且0skip。Qt.grab已看摘要/最小1080×680单行截图，列表top约86、viewport高474。两类独立脚本构建成功；实际EXE首次无Token选择local→保存回读→设置用户名/PIN→重启错PIN拦截/正确进入及exit0。绑定在隔离fake验证原local保留、Git目标含完整notes/history/images、拒已有目标、remotePIN及确认取消不复制；真实GitHub联调/实际Token绑定、实体换机及安装卸载仍未验收。最终账号选择增加默认active，账号72项复跑；关闭阶段原生异常后改main在app仍存活时deleteLater+sendPostedEvents清MainWindow，退出定向27项及两次独立EXE/最终ZIP本地完整流程正常exit0；不能从该现象推断所有Windows环境无原生退出问题。
 - UI 回归注意：guard() 可能保存并重建 QListWidget，旧 QListWidgetItem 将被销毁，必须在 guard 前保存 ID，不能 guard 后解引用旧 item。
 - Qt/PySide6 使用 LGPL v3 动态库分发，源码入口、许可证和替换权说明见 THIRD-PARTY-NOTICES.md；许可证随包保留。程序未商业签名。

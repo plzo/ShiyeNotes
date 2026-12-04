@@ -7,15 +7,16 @@ from pathlib import Path
 
 from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QIcon, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+                               QListWidgetItem, QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QVBoxLayout, QWidget)
 
 from . import APP_NAME
 from .ai import AI
 from .config import Settings
 from .editor import NoteEditor
+from .note_list import NoteList
 from .store import Store
 from .sync import Sync
 from .ui_common import Jobs, confirm, describe_changes, error, preview
@@ -168,7 +169,6 @@ class MainWindow(QMainWindow):
         search_row.addWidget(self.query, 1)
         search_row.addWidget(self.search_mode)
         search_row.addWidget(self.search_button)
-        work.addLayout(search_row)
         self.debounce = QTimer(self)
         self.debounce.setSingleShot(True)
         self.debounce.setInterval(220)
@@ -181,7 +181,7 @@ class MainWindow(QMainWindow):
         left.setMinimumWidth(325)
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 18, 0)
-        ll.setSpacing(12)
+        ll.setSpacing(8)
         filters = QHBoxLayout()
         self.category_filter = QComboBox()
         self.category_filter.addItem("全部分类", "")
@@ -194,48 +194,39 @@ class MainWindow(QMainWindow):
         filters.addWidget(self.category_filter, 1)
         filters.addWidget(self.time_filter)
         ll.addLayout(filters)
+        self.sort_ascending = self.settings.get("list_sort", "desc") == "asc"
+        self.sort_button = button("", self.toggle_sort, "compact")
+        self.sort_button.setFixedWidth(62)
+        self.update_sort_button()
+        self.list_view_mode = QComboBox()
+        self.list_view_mode.addItem("显示摘要", "summary")
+        self.list_view_mode.addItem("仅标题", "titles")
+        self.list_view_mode.setCurrentIndex(1 if self.settings.get("list_view_mode", "summary") == "titles" else 0)
+        self.list_view_mode.currentIndexChanged.connect(self.list_view_changed)
+        self.select_all_checkbox = QCheckBox("全选")
+        self.select_all_checkbox.setToolTip("仅选择当前筛选结果；取消勾选清除选择。支持 Ctrl+A。")
+        self.select_all_checkbox.clicked.connect(self.toggle_select_all)
         self.count = QLabel("0 条笔记")
         self.count.setObjectName("muted")
-        selection_header = QHBoxLayout()
-        selection_header.addWidget(self.count, 1)
-        self.select_all_button = button("全选", self.select_all_visible)
-        self.clear_selection_button = button("取消选择", self.clear_note_selection)
-        selection_header.addWidget(self.select_all_button)
-        selection_header.addWidget(self.clear_selection_button)
-        ll.addLayout(selection_header)
-        hint = QLabel("Ctrl 多选 · Shift 连选 · Ctrl+A 全选当前结果")
-        hint.setObjectName("muted")
-        ll.addWidget(hint)
-        self.bulk_bar = QWidget()
-        bulk_layout = QVBoxLayout(self.bulk_bar)
-        bulk_layout.setContentsMargins(0, 0, 0, 0)
-        bulk_layout.setSpacing(6)
-        self.selection_label = QLabel("未选择笔记")
-        self.selection_label.setObjectName("muted")
-        bulk_layout.addWidget(self.selection_label)
-        bulk_actions = QHBoxLayout()
-        bulk_actions.setSpacing(5)
-        self.bulk_delete_button = button("移入回收站", lambda: self.bulk_notes("trash"), "danger")
-        self.bulk_restore_button = button("恢复", lambda: self.bulk_notes("restore"))
-        self.bulk_purge_button = button("彻底删除", lambda: self.bulk_notes("purge"), "danger")
-        self.bulk_delete_button.setToolTip("仅将已选择笔记移入回收站，可恢复")
-        self.bulk_purge_button.setToolTip("删除前确认并备份；不抹除已有备份和 GitHub 历史")
-        self.bulk_pin_button = button("置顶", lambda: self.bulk_notes("pin"))
-        self.bulk_unpin_button = button("取消置顶", lambda: self.bulk_notes("unpin"))
-        for action in (self.bulk_delete_button, self.bulk_restore_button, self.bulk_purge_button, self.bulk_pin_button, self.bulk_unpin_button):
-            action.setStyleSheet("padding: 7px 8px;")
-            bulk_actions.addWidget(action)
-        bulk_layout.addLayout(bulk_actions)
-        ll.addWidget(self.bulk_bar)
-        self.list_widget = QListWidget()
+        list_preferences = QHBoxLayout()
+        list_preferences.setSpacing(7)
+        list_preferences.addWidget(self.select_all_checkbox)
+        list_preferences.addWidget(self.count, 1)
+        list_preferences.addWidget(self.sort_button)
+        list_preferences.addWidget(self.list_view_mode)
+        ll.addLayout(list_preferences)
+        self.list_widget = NoteList()
+        self.list_widget.setObjectName("notesList")
+        self.list_widget.setWordWrap(False)
         self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         delete_selection = QAction(self.list_widget)
         delete_selection.setShortcut(QKeySequence("Delete"))
         delete_selection.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
         delete_selection.triggered.connect(lambda: self.bulk_notes("purge" if self.trash else "trash"))
         self.list_widget.addAction(delete_selection)
-        self.list_widget.setWordWrap(True)
-        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list_widget.customContextMenuRequested.connect(self.open_note_menu)
+        self.list_widget.setToolTip("Ctrl 多选 · Shift 连选 · Ctrl+A 全选 · Delete 删除；右键管理所选笔记。")
         self.list_widget.currentItemChanged.connect(self.selection_changed)
         self.list_widget.itemSelectionChanged.connect(self.update_selection_controls)
         ll.addWidget(self.list_widget, 1)
@@ -249,6 +240,11 @@ class MainWindow(QMainWindow):
         self.editor_layout = QVBoxLayout(editor)
         self.editor_layout.setContentsMargins(22, 0, 0, 0)
         self.editor_layout.setSpacing(14)
+        self.search_panel = QWidget()
+        self.search_panel.setLayout(search_row)
+        search_row.setContentsMargins(0, 0, 0, 0)
+        self.query.setPlaceholderText("搜索标题、正文、标签…")
+        self.editor_layout.addWidget(self.search_panel)
         self.editor_meta = QLabel("新笔记 · 先记下来，再慢慢整理")
         self.editor_meta.setObjectName("muted")
         meta_row = QHBoxLayout()
@@ -557,8 +553,28 @@ class MainWindow(QMainWindow):
             error(self, exc)
             return False
 
+    def update_sort_button(self):
+        self.sort_button.setText("时间 ↑" if self.sort_ascending else "时间 ↓")
+        self.sort_button.setToolTip("按修改时间从早到晚；点击反向排序" if self.sort_ascending else "按修改时间从晚到早；点击反向排序")
+        self.sort_button.setAccessibleName("修改时间从早到晚" if self.sort_ascending else "修改时间从晚到早")
+
+    def toggle_sort(self):
+        self.sort_ascending = not self.sort_ascending
+        self.settings.update(list_sort="asc" if self.sort_ascending else "desc")
+        self.update_sort_button()
+        self.reload()
+
+    def list_view_changed(self):
+        self.settings.update(list_view_mode=self.list_view_mode.currentData())
+        self.reload()
+
     def reload(self, preserve_selection=True):
         selected_ids = self.selected_note_ids() if preserve_selection else []
+        scroll_value = self.list_widget.verticalScrollBar().value()
+        top = self.list_widget.itemAt(2, 2)
+        top_id = top.data(Qt.ItemDataRole.UserRole) if top is not None else None
+        top_offset = self.list_widget.visualItemRect(top).top() if top is not None else 0
+        self.list_widget._wheel.stop()
         selected_category = self.category_filter.currentData() or ""
         categories = self.store.categories(trash=self.trash)
         with QSignalBlocker(self.category_filter):
@@ -570,28 +586,41 @@ class MainWindow(QMainWindow):
             self.category_filter.setCurrentIndex(max(index, 0))
         query = self.query.text().strip()
         notes = self.store.list("" if self.semantic is not None else query, self.category_filter.currentData() or "", self.time_filter.currentData() or 0, self.trash, summary=True)
+        if self.sort_ascending:
+            notes.sort(key=lambda note: (not bool(note.get('pinned')), note['updated_at']))
         if self.semantic is not None:
             notes = [n for n in notes if n["id"] in self.semantic]
             notes.sort(key=lambda n: (n.get("pinned", 0), self.semantic[n["id"]].get("score", 0)), reverse=True)
         self.visible_notes = {note["id"]: note for note in notes}
         with QSignalBlocker(self.list_widget):
             self.list_widget.clear()
-            for note in notes:
+            from PySide6.QtCore import QSize
+            for number, note in enumerate(notes, 1):
                 summary_body = re.sub(r"!\[[^\]]*\]\(shiye-image:[a-f0-9]{64}\)", "[图片]", note["body"])
-                summary = " ".join(summary_body.split())[:85] or "（无正文）"
-                prefix = "↑ 置顶 · " if note.get("pinned") else ""
-                text = f"{prefix}{note['title']}\n\n{summary}\n\n{note['category']}  ·  {short_date(note['updated_at'])}"
-                if self.semantic and note["id"] in self.semantic:
-                    reason = self.semantic[note["id"]].get("reason", "")
-                    if reason:
-                        text += "\n" + reason
+                summary = " ".join(summary_body.split())[:65] or "（无正文）"
+                prefix = "↑ " if note.get("pinned") else ""
+                title_line = f"{number:02d}. {prefix}{' '.join(note['title'].split())}"
+                text = title_line if self.list_view_mode.currentData() == 'titles' else f"{title_line}\n{summary}\n{note['category']} · {short_date(note['updated_at'])}"
                 item = QListWidgetItem(text)
+                tooltip = note['title'] + "\n修改：" + short_date(note['updated_at']) + "\n" + summary
+                if self.semantic and note['id'] in self.semantic:
+                    tooltip += "\n" + str(self.semantic[note['id']].get('reason', ''))
+                item.setToolTip(tooltip)
+                item.setSizeHint(QSize(0, 36 if self.list_view_mode.currentData() == 'titles' else 82))
                 item.setData(Qt.ItemDataRole.UserRole, note["id"])
                 self.list_widget.addItem(item)
                 if note["id"] in selected_ids:
                     item.setSelected(True)
                 if self.current and self.current["id"] == note["id"]:
                     self.list_widget.setCurrentItem(item, QItemSelectionModel.SelectionFlag.NoUpdate)
+        if preserve_selection and top_id is not None:
+            anchor = next((self.list_widget.item(index) for index in range(self.list_widget.count())
+                           if self.list_widget.item(index).data(Qt.ItemDataRole.UserRole) == top_id), None)
+            if anchor is not None:
+                self.list_widget.scrollToItem(anchor, QAbstractItemView.ScrollHint.PositionAtTop)
+                self.list_widget.verticalScrollBar().setValue(self.list_widget.verticalScrollBar().value() - top_offset)
+            else:
+                self.list_widget.verticalScrollBar().setValue(scroll_value)
         self.count.setText(f"{len(notes)} 条{'已删除' if self.trash else ''}笔记" + (" · 语义结果" if self.semantic is not None else ""))
         self.empty_label.setVisible(not notes)
         self.empty_label.setText("没有匹配的笔记\n试试其他关键词、分类或时间范围。" if query else "这里还没有笔记\n点「写一条笔记」，留住第一个想法。")
@@ -602,18 +631,53 @@ class MainWindow(QMainWindow):
         return [item.data(Qt.ItemDataRole.UserRole) for item in self.list_widget.selectedItems()]
 
     def update_selection_controls(self):
-        count = len(self.selected_note_ids())
-        self.selection_label.setText(f"已选择 {count} 条" if count else "选择笔记后可批量操作")
-        for action in (self.bulk_delete_button, self.bulk_restore_button, self.bulk_purge_button, self.bulk_pin_button, self.bulk_unpin_button):
-            action.setEnabled(bool(count))
-        self.bulk_delete_button.setVisible(not self.trash)
-        self.bulk_restore_button.setVisible(self.trash)
-        self.bulk_purge_button.setVisible(self.trash)
+        selected = len(self.selected_note_ids())
+        total = self.list_widget.count()
+        with QSignalBlocker(self.select_all_checkbox):
+            self.select_all_checkbox.setChecked(total > 0 and selected == total)
+        self.select_all_checkbox.setEnabled(total > 0)
+        self.count.setText(f"{total} 条" + (f" · 选{selected}" if selected else ""))
         if self.current and self.current["id"] in self.visible_notes:
             self.purge_button.setVisible(bool(self.current["deleted"]))
             self.purge_button.setEnabled(True)
-        self.clear_selection_button.setEnabled(bool(count))
-        self.select_all_button.setEnabled(self.list_widget.count() > 0)
+
+    def toggle_select_all(self, checked):
+        if checked:
+            self.select_all_visible()
+        else:
+            self.clear_note_selection()
+
+    def open_note_menu(self, point):
+        item = self.list_widget.itemAt(point)
+        if item is None:
+            return
+        # Do not change currentItem: it may run guard() and rebuild/destroy items.
+        # A right click inside a multiselection operates on the whole selection;
+        # outside it selects only that row, without loading/discarding the draft.
+        if not item.isSelected():
+            with QSignalBlocker(self.list_widget):
+                self.list_widget.clearSelection()
+                item.setSelected(True)
+            self.update_selection_controls()
+        ids = self.selected_note_ids()
+        notes = [self.visible_notes[note_id] for note_id in ids if note_id in self.visible_notes]
+        expected = {note["id"]: note["updated_at"] for note in notes}
+        menu = QMenu(self.list_widget)
+        menu.setObjectName("noteContextMenu")
+        for label, operation, enabled in (
+            ("置顶", "pin", any(not note.get("pinned") for note in notes)),
+            ("取消置顶", "unpin", any(note.get("pinned") for note in notes)),
+            ("恢复" if self.trash else "删除（移入回收站）", "restore" if self.trash else "trash", True),
+        ):
+            action = menu.addAction(label)
+            action.setEnabled(enabled)
+            action.triggered.connect(lambda checked=False, op=operation: self.bulk_notes(op, ids, expected_versions=expected))
+        if self.trash:
+            action = menu.addAction("彻底删除…")
+            action.triggered.connect(lambda: self.bulk_notes("purge", ids, expected_versions=expected))
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.popup(self.list_widget.viewport().mapToGlobal(point))
+        return menu
 
     def select_all_visible(self):
         self.list_widget.selectAll()
@@ -622,12 +686,13 @@ class MainWindow(QMainWindow):
     def clear_note_selection(self):
         self.list_widget.clearSelection()
 
-    def bulk_notes(self, action, note_ids=None):
+    def bulk_notes(self, action, note_ids=None, *, expected_versions=None):
         ids = list(note_ids or self.selected_note_ids())
         if not ids:
             return
-        expected = {note_id: self.visible_notes[note_id]["updated_at"] for note_id in ids if note_id in self.visible_notes}
-        if self.current and self.current["id"] in ids:
+        expected = dict(expected_versions) if expected_versions is not None else {
+            note_id: self.visible_notes[note_id]["updated_at"] for note_id in ids if note_id in self.visible_notes}
+        if expected_versions is None and self.current and self.current["id"] in ids:
             expected[self.current["id"]] = self.current["updated_at"]
         # Persist/discard the editor before forming the final version-bound batch.
         current_id = self.current["id"] if self.current else None
@@ -909,6 +974,16 @@ class MainWindow(QMainWindow):
         from .ui_assistant import AssistantDialog
         AssistantDialog(self).exec()
 
+    def switch_account(self):
+        if self.sync_busy or self.jobs.busy:
+            error(self, "仍有后台操作，请完成后再切换账号，避免两个会话同时写入。")
+            return
+        if not self.guard(auto_ai=False):
+            return
+        self.switch_account_requested = True
+        if not self.close():
+            self.switch_account_requested = False
+
     def show_sync_progress(self, event):
         if self.closing or not self.sync_busy:
             return
@@ -928,12 +1003,16 @@ class MainWindow(QMainWindow):
         SettingsDialog(self).exec()
         self.configure_timer()
         if self.settings_sync_pending:
-            self.statusBar().showMessage("设置已保存到本机，将在后台同步。", 7000)
-            QTimer.singleShot(0, self.flush_settings_sync)
+            if self.settings.get("repo") or self.settings_login_pending:
+                self.statusBar().showMessage("设置已保存到本机，将在后台同步。", 7000)
+                QTimer.singleShot(0, self.flush_settings_sync)
+            else:
+                self.settings_sync_pending = False
+                self.statusBar().showMessage("设置已保存到本机；本地账号不进行远程同步。", 7000)
         if self.settings.get("repo"):
             self.sync_status.setText("本地已保存" + (" · 后台检查中" if self.sync_busy else " · 云端按需同步"))
         else:
-            self.sync_status.setText("本地优先 · 离线可用")
+            self.sync_status.setText("仅本地保存 · 未连接 GitHub" if getattr(self, "account_record", {}).get("kind") == "local" else "本地优先 · 离线可用")
 
     def flush_settings_sync(self):
         if self.closing or not self.settings_sync_pending:
@@ -942,6 +1021,8 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(500, self.flush_settings_sync)
             return
         self.settings_sync_pending = False
+        if not self.settings.get("repo") and not self.settings_login_pending:
+            return
         if self.settings_login_pending:
             self.settings_login_pending = False
             self.sync_busy = True
@@ -1000,8 +1081,11 @@ class MainWindow(QMainWindow):
             return False
         if not self.settings.get("repo"):
             if not automatic:
-                error(self, "请先在设置中授权登录 GitHub。")
-            return
+                if getattr(self, "account_record", {}).get("kind") == "local":
+                    self.open_settings()
+                else:
+                    error(self, "请先在设置中授权登录 GitHub。")
+            return False
         self.sync_service.reset_cancel()
         self.sync_service.protected_ids = frozenset({self.current["id"]}) if self.current and self.dirty else frozenset()
         self.sync_service.progress_callback = self.jobs.sync_progress.emit
@@ -1045,6 +1129,8 @@ class MainWindow(QMainWindow):
             if result["status"] == "success":
                 self.sync_paused = False
                 self.configure_timer()
+                if getattr(self, "account_manager", None) is not None:
+                    self.account_manager.refresh_public_alias(self.account_record)
                 self.semantic = None
                 self.search_generation += 1
                 if result.get("notes_changed"):
@@ -1054,7 +1140,7 @@ class MainWindow(QMainWindow):
                 if result.get("local_changes_pending"):
                     self.sync_status.setText("本地新修改已保留 · 稍后继续同步")
                     QTimer.singleShot(2500, lambda: self.start_sync(automatic=True))
-                elif automatic and not result.get("notes_changed") and not result.get("config_conflict") and result.get("config_status") != "error":
+                elif automatic and not result.get("notes_changed") and not result.get("config_conflict") and result.get("config_status") != "error" and result.get("account_lock_status") != "error":
                     self.sync_status.setText("本地已保存 · 云端已是最新")
                 if result.get("config_conflict"):
                     self.sync_status.setText("笔记已同步 · AI 配置冲突，请在设置中选择上传或恢复")

@@ -33,7 +33,7 @@ EXCLUDED_QT_MODULES = (
 
 VERSION = VSVersionInfo(
     ffi=FixedFileInfo(
-        filevers=(1, 8, 0, 0), prodvers=(1, 8, 0, 0),
+        filevers=(1, 10, 0, 0), prodvers=(1, 10, 0, 0),
         mask=0x3F, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0),
     ),
     kids=[
@@ -41,11 +41,11 @@ VERSION = VSVersionInfo(
             StringTable("080404B0", [
                 StringStruct("CompanyName", "拾页"),
                 StringStruct("FileDescription", "拾页 · AI Notes"),
-                StringStruct("FileVersion", "1.8.0"),
+                StringStruct("FileVersion", "1.10.0"),
                 StringStruct("InternalName", "ShiyeNotes"),
                 StringStruct("OriginalFilename", "ShiyeNotes.exe"),
                 StringStruct("ProductName", "拾页 · AI Notes"),
-                StringStruct("ProductVersion", "1.8.0"),
+                StringStruct("ProductVersion", "1.10.0"),
             ]),
         ]),
         VarFileInfo([VarStruct("Translation", [0x0804, 1200])]),

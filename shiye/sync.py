@@ -311,6 +311,18 @@ class Sync:
             return True
         if self._notes_cache != (repo, fingerprint):
             return True
+        lock_path = self.settings.root / "account-lock.json"
+        if lock_path.exists():
+            import hashlib
+            account_state = self._read_json(self.settings.root / "account-lock-state.json")
+            try:
+                from .accounts import validate_lock
+                lock = validate_lock(self._read_json(lock_path))
+                lock_digest = hashlib.sha256(json.dumps(lock, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+                if account_state.get("repo") != repo or account_state.get("digest") != lock_digest or account_state.get("pending"):
+                    return True
+            except ValueError:
+                return True
         with self.settings.lock:
             if not self.settings.get("sync_ai_config"):
                 return False
@@ -459,6 +471,28 @@ class Sync:
             self._progress("检查设置" if config_only else "检查本地与远端")
             result = {"status": "success", "message": ""} if config_only else self._run(resolution)
             self._check_cancel()
+            if result["status"] == "success" and not preview and (self.settings.root / "account-lock.json").exists():
+                from .accounts import sync_account_lock
+                state = self._read_state(self.settings.get('repo'))
+                account_state = self._read_json(self.settings.root / 'account-lock-state.json')
+                unchanged = self._notes_head and state.get('account_checked_head') == self._notes_head
+                try:
+                    from .accounts import validate_lock
+                    local_lock = validate_lock(self._read_json(self.settings.root / 'account-lock.json'))
+                    lock_digest = hashlib.sha256(json.dumps(local_lock,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+                    unchanged = unchanged and account_state.get('digest') == lock_digest and not account_state.get('pending')
+                    if not unchanged:
+                        self._progress("同步账号验证设置")
+                        lock_result = sync_account_lock(self.settings, self._github())
+                        result["account_lock_status"] = lock_result["status"]
+                        if self._notes_head and lock_result['status'] in ('unchanged','downloaded') and state:
+                            self._check_cancel()
+                            atomic_json(self.state_path,{**state,'account_checked_head':self._notes_head})
+                    else:
+                        result['account_lock_status']='unchanged'
+                except (ValueError, OSError, NetworkError):
+                    result["account_lock_status"] = "error"
+                    result["message"] += " 账号密码同步未完成，请在设置中检查后重试。"
             if result["status"] == "success":
                 try:
                     if not config_only and self._config_head_unchanged():
