@@ -24,7 +24,7 @@ LOCAL = ROOT / "local-only"
 BUILD = LOCAL / "build"
 RELEASE = LOCAL / "release"
 ICON = BUILD / "icons" / "shiye.ico"
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 APP = "ShiyeNotes"
 ARCH = "x64"
 REQUIRED_PACKAGES = {"PySide6": "6.8.3", "pyinstaller": "6.17.0", "Pillow": "11.3.0"}
@@ -48,7 +48,7 @@ def validate_sources() -> None:
     installer = (ROOT / "packaging" / "shiye.iss").read_text(encoding="utf-8-sig")
     for required in (
         "[Setup]", "[Files]", "[Icons]", "[Tasks]", "DefaultDirName=D:\\software\\ShiyeNotes",
-        'Excludes: "portable.flag,data\\*"', 'AppVersion "1.12.0"',
+        'Excludes: "portable.flag,data\\*"', 'AppVersion "1.13.0"',
     ):
         if required not in installer:
             raise BuildError(f"Installer definition is missing: {required}")

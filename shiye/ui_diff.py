@@ -253,6 +253,7 @@ class ChangesDialog(QDialog):
         self.operation_index = None
         self.active = None
         self._switching = False
+        self._syncing_scroll = False
         self._refresh = QTimer(self)
         self._refresh.setSingleShot(True)
         self._refresh.setInterval(180)
@@ -260,7 +261,7 @@ class ChangesDialog(QDialog):
         self.setWindowTitle("确认 AI 整理方案 · 编辑与审阅")
         self.resize(1100, 760)
         root = QVBoxLayout(self)
-        label = QLabel("右侧为变更后全文，可直接编辑；绿色是新增或替换内容，红色行标记是删除位置。\n"
+        label = QLabel("左侧为原文，右侧为可编辑修改稿；红色为删除或替换，绿色为新增，两侧滚动同步。\n"
                        "用上一处 / 下一处（Alt+↑ / Alt+↓）审阅并撤销单处 AI 修改；确认前不写入笔记。")
         label.setWordWrap(True)
         root.addWidget(label)
@@ -296,18 +297,35 @@ class ChangesDialog(QDialog):
         self.mode.setTextFormat(Qt.TextFormat.PlainText)
         self.mode.setWordWrap(True)
         layout.addWidget(self.mode)
+        panes = QSplitter(Qt.Orientation.Horizontal)
+        before_pane = QWidget()
+        before_layout = QVBoxLayout(before_pane)
+        before_layout.setContentsMargins(0, 0, 0, 0)
+        before_layout.addWidget(QLabel("原文 · 只读"))
+        self.original_view = QPlainTextEdit()
+        self.original_view.setObjectName("changeOriginalEditor")
+        self.original_view.setReadOnly(True)
+        self.original_view.setUndoRedoEnabled(False)
+        self.original_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        before_layout.addWidget(self.original_view, 1)
+        panes.addWidget(before_pane)
+        after_pane = QWidget()
+        after_layout = QVBoxLayout(after_pane)
+        after_layout.setContentsMargins(0, 0, 0, 0)
+        after_layout.addWidget(QLabel("修改稿 · 可编辑"))
         self.editor = QPlainTextEdit()
         self.editor.setObjectName("changeReviewEditor")
         self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        layout.addWidget(self.editor, 1)
-        original_label = QLabel("当前修改处的原段 · 只读（仅用于对照，不会混入正文）")
-        layout.addWidget(original_label)
-        self.original_preview = QPlainTextEdit()
-        self.original_preview.setReadOnly(True)
-        self.original_preview.setUndoRedoEnabled(False)
-        self.original_preview.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.original_preview.setMaximumHeight(125)
-        layout.addWidget(self.original_preview)
+        after_layout.addWidget(self.editor, 1)
+        panes.addWidget(after_pane)
+        panes.setSizes([420, 420])
+        layout.addWidget(panes, 1)
+        for source, target in ((self.original_view, self.editor), (self.editor, self.original_view)):
+            source.verticalScrollBar().valueChanged.connect(
+                lambda value, s=source, t=target: self.sync_scroll(s.verticalScrollBar(), t.verticalScrollBar(), value))
+            source.horizontalScrollBar().valueChanged.connect(
+                lambda value, s=source, t=target: self.sync_scroll(s.horizontalScrollBar(), t.horizontalScrollBar(), value))
+        self.current_original_text = ''
         split.addWidget(content)
         split.setSizes([230, 850])
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -402,13 +420,19 @@ class ChangesDialog(QDialog):
         self._refresh.stop()
         draft = self._draft(self.operation_index, self.fields.currentData())
         self.active = draft
-        self.editor.setDocument(draft.document)
-        if draft.cursor is not None:
-            self.editor.setTextCursor(draft.cursor)
-        else:
-            self.editor.moveCursor(QTextCursor.MoveOperation.Start)
-        self.editor.verticalScrollBar().setValue(draft.scroll[0])
-        self.editor.horizontalScrollBar().setValue(draft.scroll[1])
+        self._syncing_scroll = True
+        try:
+            self.original_view.setPlainText(draft.before)
+            self.editor.setDocument(draft.document)
+            if draft.cursor is not None:
+                self.editor.setTextCursor(draft.cursor)
+            else:
+                self.editor.moveCursor(QTextCursor.MoveOperation.Start)
+            self.editor.verticalScrollBar().setValue(draft.scroll[0])
+            self.editor.horizontalScrollBar().setValue(draft.scroll[1])
+        finally:
+            self._syncing_scroll = False
+        self.sync_scroll(self.editor.verticalScrollBar(), self.original_view.verticalScrollBar(), self.editor.verticalScrollBar().value())
         self.refresh_diff()
 
     def _document_changed(self, draft, position, removed, added):
@@ -470,6 +494,28 @@ class ChangesDialog(QDialog):
             selection.format.setProperty(QTextFormat.Property.FullWidthSelection, removed)
             selections.append(selection)
         self.editor.setExtraSelections(selections)
+        original_ranges = []
+        offsets = OffsetMap(draft.before)
+        for hunk in draft.hunks:
+            if hunk.before_start == hunk.before_end:
+                continue
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = QTextCursor(self.original_view.document())
+            selection.cursor.setPosition(offsets.qt(hunk.before_start))
+            selection.cursor.setPosition(offsets.qt(hunk.before_end), QTextCursor.MoveMode.KeepAnchor)
+            selection.format.setBackground(QColor('#5c2b32' if dark else '#fde7e9'))
+            selection.format.setForeground(QColor('#ffd9df' if dark else '#8a1c2c'))
+            original_ranges.append(selection)
+        self.original_view.setExtraSelections(original_ranges)
+
+    def sync_scroll(self, source, target, value):
+        if self._syncing_scroll or self._switching:
+            return
+        self._syncing_scroll = True
+        try:
+            target.setValue(round(value * target.maximum() / source.maximum()) if source.maximum() else 0)
+        finally:
+            self._syncing_scroll = False
 
     def show_hunk(self):
         draft = self.active
@@ -479,7 +525,7 @@ class ChangesDialog(QDialog):
         if not hunks:
             self.hunk_label.setText("无修改")
             self.mode.setText("此字段与原文一致。全文可继续编辑；其他字段的 AI 建议仍会保留。")
-            self.original_preview.clear()
+            self.current_original_text = ''
             self.undo_hunk.setEnabled(False)
             return
         hunk = hunks[draft.hunk_index]
@@ -487,23 +533,11 @@ class ChangesDialog(QDialog):
         self.hunk_label.setText(f"第 {draft.hunk_index + 1} / {len(hunks)} 处" +
                                 (" · 删除位置" if hunk.after_start == hunk.after_end else ""))
         self.mode.setText(("整体变更（超出精细对照预算，已定位共同前后文之间的变更）。" if hunk.coarse else
-                           "按行对照；全文均在同一个编辑框内，不分页、不省略。") +
+                           "按行对照；两侧全文均可阅读，不分页、不省略，滚动按比例同步。") +
                           (" 此处触及手动编辑，单处撤销已停用以免覆盖您的输入；可手动修改或整篇恢复原文。" if blocked else
-                           " 可撤销当前修改处；原段仅在下方只读区显示。") +
+                           " 可撤销当前修改处；左侧始终显示完整原文。") +
                           (" 此新建笔记已排除，不会应用。" if self.operation_index in self.excluded else ""))
-        original = draft.before[hunk.before_start:hunk.before_end]
-        if self.original_preview.toPlainText() != original:
-            self.original_preview.setPlainText(original)
-        original_selections = []
-        if original:
-            original_selection = QTextEdit.ExtraSelection()
-            original_selection.cursor = QTextCursor(self.original_preview.document())
-            original_selection.cursor.select(QTextCursor.SelectionType.Document)
-            dark = self.palette().base().color().lightness() < 128
-            original_selection.format.setBackground(QColor("#5c2b32" if dark else "#fde7e9"))
-            original_selection.format.setForeground(QColor("#ffd9df" if dark else "#8a1c2c"))
-            original_selections.append(original_selection)
-        self.original_preview.setExtraSelections(original_selections)
+        self.current_original_text = draft.before[hunk.before_start:hunk.before_end]
         self.undo_hunk.setEnabled(not blocked)
 
     def navigate(self, step):
@@ -515,10 +549,18 @@ class ChangesDialog(QDialog):
             return
         draft.hunk_index = (draft.hunk_index + step) % len(draft.hunks)
         hunk = draft.hunks[draft.hunk_index]
-        cursor = QTextCursor(draft.document)
-        cursor.setPosition(draft.offsets.qt(hunk.after_start))
-        self.editor.setTextCursor(cursor)
-        self.editor.ensureCursorVisible()
+        self._syncing_scroll = True
+        try:
+            cursor = QTextCursor(draft.document)
+            cursor.setPosition(draft.offsets.qt(hunk.after_start))
+            self.editor.setTextCursor(cursor)
+            self.editor.ensureCursorVisible()
+            original_cursor = QTextCursor(self.original_view.document())
+            original_cursor.setPosition(OffsetMap(draft.before).qt(hunk.before_start))
+            self.original_view.setTextCursor(original_cursor)
+            self.original_view.ensureCursorVisible()
+        finally:
+            self._syncing_scroll = False
         self.show_hunk()
 
     def _replace(self, draft, start, end, replacement):

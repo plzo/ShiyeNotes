@@ -13,7 +13,7 @@
 #endif
 
 #define AppName "拾页 · AI Notes"
-#define AppVersion "1.12.0"
+#define AppVersion "1.13.0"
 #define AppExe "ShiyeNotes.exe"
 
 [Setup]
@@ -47,7 +47,7 @@ WizardResizable=yes
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=no
-VersionInfoVersion=1.12.0.0
+VersionInfoVersion=1.13.0.0
 VersionInfoProductName={#AppName}
 VersionInfoDescription={#AppName} 安装程序
 

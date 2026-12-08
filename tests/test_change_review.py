@@ -64,8 +64,10 @@ class ChangeReviewTests(unittest.TestCase):
         self.assertEqual(dialog.editor.toPlainText(), body)
         self.assertFalse(dialog.editor.isReadOnly())
         self.assertEqual(dialog.editor.lineWrapMode(), QPlainTextEdit.LineWrapMode.NoWrap)
-        self.assertEqual(len(dialog.findChildren(QPlainTextEdit)), 2)
-        self.assertTrue(dialog.original_preview.isReadOnly())
+        self.assertEqual(len([edit for edit in dialog.findChildren(QPlainTextEdit) if edit.isVisible()]), 2)
+        self.assertEqual(dialog.original_view.toPlainText(), self.note['body'])
+        self.assertTrue(dialog.original_view.isReadOnly())
+        self.assertTrue(dialog.original_view.isReadOnly())
         with self.assertRaises(TypeError):
             dialog.originals[0]["body"] = "非法改稿"
         with self.assertRaises(TypeError):
@@ -84,12 +86,31 @@ class ChangeReviewTests(unittest.TestCase):
                 iterator += 1
             block = block.next()
 
+    def test_two_full_panes_sync_vertical_horizontal_and_keep_manual_draft(self):
+        before = '\n'.join(f'{index}: ' + '横向内容'*45 for index in range(200))
+        note = self.store.save('双栏', before)
+        after = before.replace('100: ', '改动100: ')
+        dialog = self.show_review([{'action':'update','id':note['id'],'expected':note['updated_at'],'body':after}])
+        self.assertEqual(dialog.original_view.toPlainText(), before)
+        self.assertEqual(dialog.editor.toPlainText(), after)
+        for source, target in ((dialog.original_view,dialog.editor),(dialog.editor,dialog.original_view)):
+            for scrollbar, other in ((source.verticalScrollBar(),target.verticalScrollBar()),
+                                     (source.horizontalScrollBar(),target.horizontalScrollBar())):
+                self.assertGreater(scrollbar.maximum(), 0)
+                scrollbar.setValue(scrollbar.maximum()//2)
+                self.assertAlmostEqual(scrollbar.value()/scrollbar.maximum(),other.value()/other.maximum(),delta=.03)
+        dialog.editor.insertPlainText('用户手改')
+        dialog.refresh_diff()
+        self.assertEqual(dialog.original_view.toPlainText(),before)
+        self.assertIn('用户手改',dialog.reviewed_changes()[0]['body'])
+        self.assertTrue(dialog.original_view.extraSelections())
+
     def test_hunk_navigation_and_independent_undo_replacement(self):
         dialog = self.show_review()
         self.assertEqual(len(dialog.active.hunks), 2)
-        self.assertEqual(dialog.original_preview.toPlainText(), "旧甲\n")
+        self.assertEqual(dialog.current_original_text, "旧甲\n")
         dialog.next.click()
-        self.assertEqual(dialog.original_preview.toPlainText(), "旧乙\n")
+        self.assertEqual(dialog.current_original_text, "旧乙\n")
         self.assertGreater(dialog.editor.textCursor().position(), 0)
         dialog.undo_hunk.click()
         self.assertIn("新甲", dialog.editor.toPlainText())
@@ -113,7 +134,7 @@ class ChangeReviewTests(unittest.TestCase):
         dialog = self.show_review([self.change(body=after)])
         self.assertEqual(dialog.editor.toPlainText(), after)
         self.assertNotIn("旧甲", dialog.editor.toPlainText())
-        self.assertEqual(dialog.original_preview.toPlainText(), "旧甲\n")
+        self.assertEqual(dialog.current_original_text, "旧甲\n")
         hunk = dialog.active.hunks[0]
         self.assertEqual(hunk.after_start, hunk.after_end)
         self.assertIn("删除位置", dialog.hunk_label.text())
@@ -125,7 +146,7 @@ class ChangeReviewTests(unittest.TestCase):
     def test_insert_only_hunk_undo_and_native_undo_are_preserved(self):
         after = self.note["body"].replace("共同一\n", "共同一\n新增段😀\n")
         dialog = self.show_review([self.change(body=after)])
-        self.assertEqual(dialog.original_preview.toPlainText(), "")
+        self.assertEqual(dialog.current_original_text, "")
         dialog.revert_hunk()
         self.assertEqual(dialog.editor.toPlainText(), self.note["body"])
         dialog.editor.undo()

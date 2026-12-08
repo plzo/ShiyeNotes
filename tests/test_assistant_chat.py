@@ -340,13 +340,13 @@ class AssistantChatTests(unittest.TestCase):
         self.assertEqual(dialog.fields.count(), 4)
         for field in ("title", "body", "category", "tags"):
             dialog.fields.setCurrentIndex(dialog.fields.findData(field))
-            self.assertTrue(dialog.original_preview.isReadOnly())
+            self.assertTrue(dialog.original_view.isReadOnly())
             self.assertFalse(dialog.editor.isReadOnly())
             self.assertTrue(dialog.editor.extraSelections())
         dialog.fields.setCurrentIndex(dialog.fields.findData("body"))
         self.assertEqual(dialog.editor.toPlainText(), "<script>源码</script>\n新增")
         dialog.operations.setCurrentItem(dialog._items[1])
-        self.assertEqual(dialog.original_preview.toPlainText(), "")
+        self.assertEqual(dialog.current_original_text, "")
         self.assertEqual(dialog.editor.toPlainText(), "新笔记全文")
         dialog.fields.setCurrentIndex(dialog.fields.findData("category"))
         self.assertEqual(dialog.editor.toPlainText(), "未分类")
@@ -420,7 +420,7 @@ class AssistantChatTests(unittest.TestCase):
         self.store.save(self.note["title"], before, note_id=self.note["id"], expected=self.note["updated_at"])
         current = self.store.get(self.note["id"])
         dialog = self.preview([{**self.change(body="共同😀\r\n新😀\r\n末行"), "expected": current["updated_at"]}])
-        self.assertEqual(dialog.original_preview.toPlainText(), "旧😀\n")
+        self.assertEqual(dialog.current_original_text, "旧😀\r\n")
         selections = dialog.editor.extraSelections()
         self.assertEqual(selections[0].cursor.selectedText(), "新😀 ")
 
@@ -434,7 +434,7 @@ class AssistantChatTests(unittest.TestCase):
         dialog.editor.verticalScrollBar().setValue(dialog.editor.verticalScrollBar().maximum())
         self.assertIn("第79行", dialog.editor.toPlainText())
         self.assertTrue(dialog.editor.extraSelections())
-        self.assertIn("😀", dialog.original_preview.toPlainText())
+        self.assertIn("😀", dialog.current_original_text)
         self.assertNotIn("😀", dialog.editor.toPlainText())
 
 

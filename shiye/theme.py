@@ -150,6 +150,7 @@ QPushButton { border-radius:7px; padding:9px 14px; }
 QPushButton#compact { padding:5px 9px; }
 QListWidget::item { padding:16px 14px; margin:0px 4px 9px 0px; border-radius:9px; }
 QListWidget#notesList::item { padding:6px 10px; margin:0px 3px 4px 0px; border-radius:6px; }
+QListWidget#folderGrid::item { padding:8px; margin:2px; border-radius:7px; }
 QTabBar::tab { padding:10px 18px; }
 """
 

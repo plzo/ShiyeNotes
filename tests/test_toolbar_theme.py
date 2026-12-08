@@ -65,6 +65,28 @@ class ToolbarThemeTests(unittest.TestCase):
         (self.root/'settings.json').write_text(json.dumps({'sync_minutes':5,'ai_config_settings_version':1}),encoding='utf-8')
         loaded=Settings(self.root)
         self.assertEqual(loaded.get('theme'),'light')
+    def test_only_folder_button_remains_and_scope_still_lists_real_folders(self):
+        w = self.window
+        self.assertFalse(hasattr(w, 'folder_picker'))
+        self.assertTrue(w.folder_button.isVisible())
+        self.assertIs(w.folder_button.parentWidget(), w.sidebar)
+        folder = self.store.create_folder('项目资料')
+        w.reload()
+        self.assertGreaterEqual(w.search_scope.findData('folder:' + folder['id']), 0)
+        w.set_location(folder_id=folder['id'])
+        self.assertEqual(w.heading.text(), '项目资料')
+
+    def test_folder_button_remains_readable_in_both_themes(self):
+        w = self.window
+        for theme in ('light', 'dark', 'light'):
+            with self.subTest(theme=theme):
+                w.apply_theme(theme)
+                QTest.qWait(25)
+                image = w.folder_button.grab().toImage()
+                background = image.pixelColor(image.width() // 2, image.height() - 5)
+                self.assertLess(background.lightness(), 100)
+                self.assertGreater(w.folder_button.palette().color(QPalette.ColorRole.ButtonText).lightness(), 180)
+
     def test_sidebar_actions_remain_reachable_at_minimum_width(self):
         w=self.window
         w.resize(1080,680);QTest.qWait(60)

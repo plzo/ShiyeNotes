@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime
 from pathlib import Path
 
@@ -9,14 +8,14 @@ from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QIcon, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-                               QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+                               QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QVBoxLayout, QWidget)
 
 from . import APP_NAME
 from .ai import AI
 from .config import Settings
 from .editor import NoteEditor
-from .note_list import NoteList
+from .note_list import NoteList, note_list_item
 from .store import Store
 from .sync import Sync
 from .ui_common import Jobs, confirm, describe_changes, error, preview
@@ -122,16 +121,9 @@ class MainWindow(QMainWindow):
         self.archive_button = button("▣   归档", lambda: self.set_location(archived=True), "nav")
         self.archive_button.setCheckable(True)
         side.addWidget(self.archive_button)
-        folder_row = QHBoxLayout()
-        self.folder_picker = QComboBox()
-        self.folder_picker.setToolTip("选择文件夹查看其中笔记；右键笔记可移入或移出。")
-        self.folder_picker.addItem("文件夹…", None)
-        self.folder_picker.currentIndexChanged.connect(self.select_folder)
-        folder_row.addWidget(self.folder_picker, 1)
-        self.folder_button = button("文件夹", self.open_folder_manager, "compact")
-        self.folder_button.setToolTip("打开文件夹管理：创建、重命名、删除及查看内容")
-        folder_row.addWidget(self.folder_button)
-        side.addLayout(folder_row)
+        self.folder_button = button("▰   文件夹", self.open_folder_manager, "nav")
+        self.folder_button.setToolTip("打开文件夹面板；双击浏览，右键管理，确定后切换。")
+        side.addWidget(self.folder_button)
         side.addSpacing(8)
         self.assistant_button = button("✧   AI 笔记助手", self.open_assistant, "nav")
         side.addWidget(self.assistant_button)
@@ -726,20 +718,10 @@ class MainWindow(QMainWindow):
         self.visible_notes = {note["id"]: note for note in notes}
         with QSignalBlocker(self.list_widget):
             self.list_widget.clear()
-            from PySide6.QtCore import QSize
             for number, note in enumerate(notes, 1):
-                summary_body = re.sub(r"!\[[^\]]*\]\(shiye-image:[a-f0-9]{64}\)", "[图片]", note["body"])
-                summary = " ".join(summary_body.split())[:65] or "（无正文）"
-                prefix = "↑ " if note.get("pinned") else ""
-                title_line = f"{number:02d}. {prefix}{' '.join(note['title'].split())}"
-                text = title_line if self.list_view_mode.currentData() == 'titles' else f"{title_line}\n{summary}\n{note['category']} · {short_date(note['updated_at'])}"
-                item = QListWidgetItem(text)
-                tooltip = note['title'] + "\n修改：" + short_date(note['updated_at']) + "\n" + summary
+                item = note_list_item(note, number, titles_only=self.list_view_mode.currentData() == 'titles')
                 if self.semantic and note['id'] in self.semantic:
-                    tooltip += "\n" + str(self.semantic[note['id']].get('reason', ''))
-                item.setToolTip(tooltip)
-                item.setSizeHint(QSize(0, 36 if self.list_view_mode.currentData() == 'titles' else 82))
-                item.setData(Qt.ItemDataRole.UserRole, note["id"])
+                    item.setToolTip(item.toolTip() + "\n" + str(self.semantic[note['id']].get('reason', '')))
                 self.list_widget.addItem(item)
                 if note["id"] in selected_ids:
                     item.setSelected(True)
@@ -928,19 +910,14 @@ class MainWindow(QMainWindow):
             self.reload()
 
     def refresh_folders(self):
-        with QSignalBlocker(self.folder_picker):
-            self.folder_picker.clear()
-            self.folder_picker.addItem("文件夹…", None)
-            for folder in self.store.folders():
-                self.folder_picker.addItem(folder['name'], folder['id'])
-            self.folder_picker.setCurrentIndex(max(0, self.folder_picker.findData(self.location_folder)))
+        folders = self.store.folders()
         with QSignalBlocker(self.search_scope):
             scope = self.search_scope.currentData()
             self.search_scope.clear()
             self.search_scope.addItem("全部笔记", "inbox")
             self.search_scope.addItem("归档", "archive")
             self.search_scope.addItem("全局搜索", "global")
-            for folder in self.store.folders():
+            for folder in folders:
                 self.search_scope.addItem("文件夹：" + folder['name'], "folder:" + folder['id'])
             self.search_scope.setCurrentIndex(max(0, self.search_scope.findData(scope)))
 
@@ -968,11 +945,6 @@ class MainWindow(QMainWindow):
             if index >= 0:
                 self.search_scope.setCurrentIndex(index)
         self.search_scope.setEnabled(not self.trash)
-
-    def select_folder(self):
-        folder_id = self.folder_picker.currentData()
-        if folder_id:
-            self.set_location(folder_id=folder_id)
 
     def create_folder(self, note_ids=None, expected=None):
         name, accepted = QInputDialog.getText(self, "新建文件夹", "文件夹名称")

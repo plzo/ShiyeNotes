@@ -1,6 +1,27 @@
 """Pixel scrolling with a short eased wheel transition; keeps native selection keys."""
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt
-from PySide6.QtWidgets import QListWidget, QAbstractItemView
+from datetime import datetime
+import re
+
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt
+from PySide6.QtWidgets import QListWidget, QListWidgetItem, QAbstractItemView
+
+
+def note_list_item(note, number, *, titles_only=False):
+    """Shared home/folder note rows; list queries must supply only summary text."""
+    summary_body = re.sub(r"!\[[^\]]*\]\(shiye-image:[a-f0-9]{64}\)", "[图片]", note['body'])
+    summary = ' '.join(summary_body.split())[:65] or '（无正文）'
+    prefix = '↑ ' if note.get('pinned') else ''
+    title = f"{number:02d}. {prefix}{' '.join(note['title'].split())}"
+    try:
+        modified = datetime.fromisoformat(note['updated_at']).astimezone().strftime('%m月%d日 %H:%M')
+    except (ValueError, TypeError):
+        modified = str(note['updated_at'])
+    text = title if titles_only else f"{title}\n{summary}\n{note['category']} · {modified}"
+    item = QListWidgetItem(text)
+    item.setToolTip(note['title'] + '\n修改：' + modified + '\n' + summary)
+    item.setSizeHint(QSize(0, 36 if titles_only else 82))
+    item.setData(Qt.ItemDataRole.UserRole, note['id'])
+    return item
 
 
 class NoteList(QListWidget):

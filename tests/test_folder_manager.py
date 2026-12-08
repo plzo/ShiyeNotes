@@ -2,7 +2,7 @@
 from pathlib import Path
 import tempfile,unittest
 from unittest.mock import patch
-from PySide6.QtCore import QCoreApplication,QEvent,Qt
+from PySide6.QtCore import QCoreApplication,QEvent,QPoint,Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication,QInputDialog,QMessageBox
 from shiye.config import Settings
@@ -79,6 +79,91 @@ class FolderManagerTests(unittest.TestCase):
         self.assertEqual(self.store.folders()[0]['name'],'重命名资料')
         with patch.object(QMessageBox,'exec',return_value=0):d.delete_folder()
         self.assertEqual(self.store.folders()[0]['id'],identity)
+    def test_icon_grid_double_click_browses_only_confirm_selects_folder(self):
+        folder,a,b,c=self.seed()
+        d=FolderManagerDialog(self.w);self.windows.append(d);d.show();QTest.qWait(30)
+        self.assertEqual(d.folders.viewMode(),d.folders.ViewMode.IconMode)
+        self.assertFalse(d.confirm_button.isEnabled())
+        item=d.folders.item(0)
+        d.folders.setCurrentItem(item)
+        self.assertTrue(d.confirm_button.isEnabled())
+        self.assertIsNone(d.opened_folder)
+        self.assertIsNone(self.w.location_folder)
+        QTest.mouseClick(d.folders.viewport(),Qt.MouseButton.LeftButton,
+                        Qt.KeyboardModifier.NoModifier,d.folders.visualItemRect(item).center())
+        QTest.mouseDClick(d.folders.viewport(),Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier,d.folders.visualItemRect(item).center())
+        QTest.qWait(25)
+        self.assertIs(d.pages.currentWidget(),d.notes)
+        self.assertEqual(d.notes.count(),1)
+        self.w.set_location(folder_id=folder['id'])
+        self.assertEqual(d.notes.item(0).text(),self.w.list_widget.item(0).text())
+        self.assertEqual(d.notes.item(0).sizeHint(),self.w.list_widget.item(0).sizeHint())
+        self.assertEqual(d.result(),0)
+        self.assertTrue(d.folders.isHidden())
+        d.confirm_button.click()
+        self.assertEqual(d.opened_folder,folder['id'])
+        self.assertEqual(d.result(),d.DialogCode.Accepted)
+
+    def test_folder_commands_are_context_only_and_grid_selection_confirm_works(self):
+        folder,*_=self.seed()
+        d=FolderManagerDialog(self.w);self.windows.append(d);d.show();QTest.qWait(20)
+        self.assertFalse(hasattr(d,'create_button'))
+        self.assertFalse(hasattr(d,'rename_button'))
+        self.assertFalse(hasattr(d,'delete_button'))
+        self.assertFalse(hasattr(d,'open_button'))
+        item=d.folders.item(0)
+        menu=d.folder_menu(d.folders.visualItemRect(item).center())
+        self.assertEqual({a.text() for a in menu.actions() if not a.isSeparator()},
+                         {'新建文件夹…','打开','重命名…','删除文件夹…'})
+        menu.close()
+        empty=d.folder_menu(QPoint(d.folders.viewport().width()-5,d.folders.viewport().height()-5))
+        self.assertEqual([a.text() for a in empty.actions()],['新建文件夹…'])
+        empty.close()
+        self.assertFalse(d.confirm_button.isEnabled())
+        d.folders.setCurrentItem(item);d.confirm_button.click()
+        self.assertEqual(d.opened_folder,folder['id'])
+
+    def test_folder_cancel_does_not_switch_main_view(self):
+        folder,*_=self.seed()
+        with patch.object(FolderManagerDialog,'exec',return_value=FolderManagerDialog.DialogCode.Rejected):
+            self.w.open_folder_manager()
+        self.assertIsNone(self.w.location_folder)
+        def select(dialog):
+            dialog.folders.setCurrentRow(0)
+            dialog.accept()
+            return dialog.result()
+        with patch.object(FolderManagerDialog,'exec',select):
+            self.w.open_folder_manager()
+        self.assertEqual(self.w.location_folder,folder['id'])
+
+    def test_grid_context_delete_retains_both_release_and_trash_choices(self):
+        import time
+        for trash_notes in (False, True):
+            with self.subTest(trash_notes=trash_notes):
+                folder=self.store.create_folder('待删除'+str(trash_notes))
+                note=self.store.save('待处理笔记','仍应保留正文')
+                self.store.move_notes([note['id']],folder_id=folder['id'])
+                d=FolderManagerDialog(self.w);self.windows.append(d);d.show()
+                item=next(d.folders.item(i) for i in range(d.folders.count())
+                          if d.folders.item(i).data(Qt.ItemDataRole.UserRole)==folder['id'])
+                d.folders.setCurrentItem(item)
+                def choose(box):
+                    text='文件夹和笔记一起删除' if trash_notes else '仅删文件夹，保留笔记'
+                    next(button for button in box.buttons() if button.text()==text).click()
+                    return 0
+                with patch.object(QMessageBox,'exec',choose):
+                    menu=d.folder_menu(d.folders.visualItemRect(item).center())
+                    next(action for action in menu.actions() if action.text()=='删除文件夹…').trigger()
+                    menu.close()
+                    deadline=time.monotonic()+4
+                    while d.pending and time.monotonic()<deadline:QTest.qWait(10)
+                self.assertFalse(d.pending)
+                self.assertNotIn(folder['id'],{f['id'] for f in self.store.folders()})
+                self.assertEqual(self.store.get(note['id'])['deleted'],int(trash_notes))
+                self.assertEqual(self.store.get(note['id'])['body'],'仍应保留正文')
+                d.close()
+
     def test_pin_and_unpin_never_ask_but_delete_still_confirms(self):
         note=self.store.save('置顶','内容');self.w.reload();self.w.select_all_visible()
         with patch('shiye.ui_main.confirm',side_effect=AssertionError('pin must not confirm')):
